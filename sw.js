@@ -1,6 +1,6 @@
 // Service worker: network-first for the app (always the newest code online), cache when offline.
 // Bump CACHE when you deploy so the old cache gets cleared.
-const CACHE = 'character-wheel-v2.2.0';
+const CACHE = 'character-wheel-v2.2.1';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/engine.js', './js/store.js', './js/wheel.js', './js/card.js', './js/defaults.js',

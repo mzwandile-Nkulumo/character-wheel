@@ -849,7 +849,7 @@ function viewGroup() {
   if (!state.group) {
     return `<section class="card">
       <h2>Your group</h2>
-      <p class="muted">A group is your party. Members see each other's <b>wheels, levels, quest lists</b> and <b>quest logs from the last 30 days</b>. Private notes never leave your phone.</p>
+      <p class="muted">A group is your party. Members see each other's <b>wheels, levels, quest lists</b> and <b>quest logs from the last 30 days</b>. Private notes are never shared with your group.</p>
       <p class="muted small">The ${Object.keys(DEFAULT_XP).length} standard quests count straight away. Any new quest or XP change goes to the <b>council</b>: it earns XP once a majority of the group approves, at the XP the group agrees on.</p>
       <form data-submit="create-group" class="mt"><label>Group name<input name="gname" maxlength="40" required placeholder="e.g. Night Owls" autocomplete="off"></label>
         <button class="btn primary mt">Create group</button></form>
