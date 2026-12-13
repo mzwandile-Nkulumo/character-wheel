@@ -1,4 +1,4 @@
-# Publishes Character Wheel to GitHub Pages.
+# Publishes Character Wheel: pushes to GitHub, then deploys to Firebase Hosting (https://lifeforge.web.app).
 # Usage: ./deploy.ps1 [-Repo character-wheel]
 # Note: GitHub Pages on a free account needs a PUBLIC repo. Only the app code is public:
 # your logged data lives in your browser and is never in the repo.
@@ -37,11 +37,8 @@ if (-not (Test-Native { gh repo view "$owner/$Repo" })) {
   Invoke-Native { git push -u origin main } "git push"
 }
 
-Write-Host "[4/4] Enabling GitHub Pages..." -ForegroundColor Cyan
-if (-not (Test-Native { gh api "repos/$owner/$Repo/pages" })) {
-  Invoke-Native { gh api -X POST "repos/$owner/$Repo/pages" -f "source[branch]=main" -f "source[path]=/" | Out-Null } "enable Pages"
-}
-
-$url = "https://$($owner.ToLower()).github.io/$Repo/"
-Write-Host "`nDone. Live in ~1-2 minutes at: $url" -ForegroundColor Green
-Write-Host "Check build status: gh api repos/$owner/$Repo/pages/builds/latest --jq .status"
+Write-Host "[4/4] Publishing to Firebase Hosting (lifeforge.web.app)..." -ForegroundColor Cyan
+$env:npm_config_loglevel = "error"
+Invoke-Native { npx.cmd --yes firebase-tools@13 deploy --only hosting } "firebase hosting deploy"
+Write-Host "`nDone. Live at: https://lifeforge.web.app" -ForegroundColor Green
+Write-Host "(GitHub Pages also updates from the push and shows the 'we've moved' notice.)"

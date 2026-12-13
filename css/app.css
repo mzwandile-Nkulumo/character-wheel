@@ -294,3 +294,5 @@ fieldset.choice { border: 1px solid var(--border); border-radius: 10px; padding:
 fieldset.choice label { font-weight: normal; margin: 0; }
 .acct-email { word-break: break-all; }
 .chip.signin { cursor: pointer; border-color: var(--accent); color: var(--accent-hi); background: transparent; font: inherit; font-size: 12px; }
+.card.moved { border-color: var(--accent); }
+.card.moved a:not(.btn) { color: var(--accent-hi); }

@@ -1,5 +1,7 @@
 # Character Wheel
 
+Live at **https://lifeforge.web.app** (Firebase Hosting). The old GitHub Pages address shows a "we've moved" notice.
+
 Your Life OS character sheet as an installable app. Log quests, earn XP, level up the 8 areas of your Wheel of Life, play it with a **group** that votes on custom quests, and sync it across your own devices with an **account**.
 
 ## What's in it

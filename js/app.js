@@ -11,7 +11,7 @@ import { cardPNG } from './card.js';
 import * as sync from './sync.js';
 import { metaOf, hash, mergeStates } from './merge.js';
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -633,6 +633,17 @@ const needsMyVote = (p, d = decideProposal(p, memberIds())) => {
   return me && p.by !== me && (p.voters || []).includes(me) && !p.votes?.[me] && d.status === 'pending';
 };
 
+// The app moved from GitHub Pages to its own address. Data in this browser belongs to the old
+// address, so explain how to bring it along.
+const NEW_HOME = 'https://lifeforge.web.app/';
+function movedBanner() {
+  if (!location.hostname.endsWith('github.io')) return '';
+  return `<section class="card moved"><h2>We've moved → <a href="${NEW_HOME}">lifeforge.web.app</a></h2>
+    <p class="muted small">${state.account ? 'You have an account: open the new address and sign in. Everything comes with you.'
+      : 'This browser keeps your data per address. To bring it along: <b>Me → Export backup</b> here, then <b>Import backup</b> at the new address, or create an account here first and sign in there.'}</p>
+    <a class="btn primary" href="${NEW_HOME}">Open lifeforge.web.app</a></section>`;
+}
+
 function render() {
   applyTheme();
   const S = sheet();
@@ -644,7 +655,7 @@ function render() {
   if (badge) { badge.textContent = votes || ''; badge.hidden = !votes; }
   const views = { sheet: viewSheet, quests: viewQuests, group: viewGroup, me: viewMe };
   if (!views[tab]) tab = 'sheet';
-  view.innerHTML = views[tab](S);
+  view.innerHTML = movedBanner() + views[tab](S);
   if (dialog.open && modalRefresh) modalRefresh();
 }
 
