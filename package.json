@@ -1,6 +1,6 @@
 {
   "name": "character-wheel",
-  "version": "1.1.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Life OS character sheet as an installable PWA. Static, no build step.",

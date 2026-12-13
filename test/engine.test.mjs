@@ -49,7 +49,7 @@ test('ISO week keys', () => {
 
 test('computeSheet + class', () => {
   const s = normalize({});
-  s.logs = [log('devtask', 'building', 5, '2026-12-01'), log('devtask', 'building', 30, '2026-12-01'), log('word', 'faith', 1, '2026-12-01')];
+  s.logs = [log('devtask', 'building', 5, '2026-12-01'), log('shipped', 'building', 30, '2026-12-01'), log('word', 'faith', 1, '2026-12-01')];
   const S = computeSheet(s, new Date(2026, 11, 13));
   assert.equal(S.totalXP, 36);
   const b = S.cats.find((c) => c.id === 'building');

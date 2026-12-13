@@ -7,6 +7,7 @@ const HEX = /^#[0-9a-f]{6}$/i;
 export const uid = () => (globalThis.crypto?.randomUUID?.() ??
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`).replace(/[^\w-]/g, '');
 
+const pid = (v) => typeof v === 'string' && /^[\w-]{1,60}$/.test(v);
 const clampInt = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
 const s = (v, max) => String(v ?? '').slice(0, max);
 
@@ -28,11 +29,12 @@ export function normalize(raw = {}) {
   const catIds = new Set(categories.map((c) => c.id));
   const actions = (Array.isArray(r.actions) ? r.actions : hasCats ? [] : DEFAULT_ACTIONS)
     .filter((a) => catIds.has(a.catId))
-    .map((a) => ({ id: s(a.id, 60) || uid(), catId: a.catId, name: s(a.name, 40) || 'Quest', xp: clampInt(a.xp, 1, 100, 1), daily: !!a.daily }));
+    .map((a) => ({ id: s(a.id, 60) || uid(), catId: a.catId, name: s(a.name, 40) || 'Quest', xp: clampInt(a.xp, 1, 100, 1), daily: !!a.daily,
+      ...(pid(a.proposalId) ? { proposalId: a.proposalId } : {}) }));
   const logs = (Array.isArray(r.logs) ? r.logs : [])
     .filter((l) => l && catIds.has(l.catId) && /^\d{4}-\d{2}-\d{2}$/.test(l.date))
     .map((l) => ({ id: s(l.id, 60) || uid(), t: Number(l.t) || 0, date: l.date, actionId: s(l.actionId, 60), catId: l.catId,
-      name: s(l.name, 40), xp: clampInt(l.xp, 1, 100, 1), note: s(l.note, 280) }))
+      name: s(l.name, 40), xp: clampInt(l.xp, 1, 100, 1), note: s(l.note, 280), ...(pid(l.proposalId) ? { proposalId: l.proposalId } : {}) }))
     .sort((a, b) => a.t - b.t);
   const reviews = {};
   for (const [wk, sc] of Object.entries(r.reviews || {})) {
@@ -40,10 +42,23 @@ export function normalize(raw = {}) {
     reviews[wk] = {};
     for (const [id, v] of Object.entries(sc)) if (catIds.has(id)) reviews[wk][id] = clampInt(v, 1, 10, 5);
   }
-  const party = (Array.isArray(r.party) ? r.party : []).filter((f) => f && f.p && f.id);
+  // group membership (one group at a time) + council state
+  const gr = r.group;
+  const group = gr && typeof gr.id === 'string' && /^[\w-]{4,60}$/.test(gr.id) && typeof gr.secret === 'string'
+    ? { id: gr.id, secret: s(gr.secret, 80), name: s(gr.name, 40) || 'Group' } : null;
+  const decisions = {};
+  for (const [k, d] of Object.entries(r.decisions || {})) {
+    if (pid(k) && d && ['approved', 'rejected'].includes(d.status)) decisions[k] = { status: d.status, xp: d.status === 'approved' ? clampInt(d.xp, 1, 100, 1) : 0 };
+  }
+  // my proposals not yet accepted by the server (offline, or not in a group yet)
+  const outbox = {};
+  for (const [k, p] of Object.entries(r.outbox || {})) {
+    if (pid(k) && p && catIds.has(p.catId)) outbox[k] = { kind: p.kind === 'once' ? 'once' : 'quest', catId: p.catId, name: s(p.name, 40) || 'Quest', xp: clampInt(p.xp, 1, 100, 1), daily: !!p.daily, createdAt: Number(p.createdAt) || Date.now() };
+  }
   const st = r.settings || {};
   return {
-    version: 1, profile, categories, actions, logs, reviews, party,
+    version: 2, profile, categories, actions, logs, reviews, group, decisions, outbox,
+    account: r.account && typeof r.account.email === 'string' ? { email: s(r.account.email, 120) } : null,
     settings: {
       theme: ['auto', 'dark', 'light'].includes(st.theme) ? st.theme : 'dark',
       accent: HEX.test(st.accent) ? st.accent.toLowerCase() : '#2f8f83',

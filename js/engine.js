@@ -1,5 +1,6 @@
 // Pure game logic: levels, stats, streaks and the privacy-safe share payload.
 // No DOM access here, so it runs (and is tested) in Node as well as the browser.
+import { DEFAULT_ACTIONS } from './defaults.js';
 
 export const CURVES = {
   overall: { base: 100, step: 25 }, // same as the vault: 100, 125, 150 ...
@@ -77,12 +78,62 @@ export function latestReview(state) {
 }
 
 // ---------- the sheet ----------
+// ---------- group agreement ----------
+// The standard quests (from the vault) are pre-agreed at their default XP.
+// Everything else needs a council proposal that the group approves.
+export const DEFAULT_XP = Object.fromEntries(DEFAULT_ACTIONS.map((a) => [a.id, a.xp]));
+
+export const median = (xs) => {
+  const s = [...xs].sort((a, b) => a - b), m = s.length >> 1;
+  return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2);
+};
+
+// Majority of the whole group, the proposer counting as an implicit yes.
+// Voters are the other members when the proposal was made. A voter who left without
+// voting stops counting; votes already cast stand. Agreed XP = median of the proposer's
+// XP and every approver's suggested XP.
+export function decideProposal(p, memberIds) {
+  const votes = p.votes || {};
+  const eligible = (p.voters || []).filter((u) => u !== p.by && (memberIds.has(u) || votes[u]));
+  const n = eligible.length;
+  if (!n) return { status: 'pending', waiting: true, yes: 0, no: 0, need: 1, n: 0 };
+  const need = Math.floor((n + 1) / 2);
+  const yes = eligible.filter((u) => votes[u]?.ok === true);
+  const no = eligible.filter((u) => votes[u]?.ok === false);
+  const base = { yes: yes.length, no: no.length, need, n };
+  if (yes.length >= need) return { ...base, status: 'approved', xp: median([p.xp, ...yes.map((u) => votes[u].xp)]) };
+  if (no.length > n - need) return { ...base, status: 'rejected', xp: 0 };
+  return { ...base, status: 'pending' };
+}
+
+const fromDecision = (pid, state, proposed) => {
+  const d = pid && state.decisions?.[pid];
+  if (d) return d.status === 'approved' ? { status: 'approved', xp: d.xp } : { status: 'rejected', xp: 0 };
+  return { status: pid ? 'pending' : 'unverified', xp: 0, proposed };
+};
+
+// status: standard | approved | pending | rejected | unverified
+export function questStatus(a, state) {
+  if (!a.proposalId && DEFAULT_XP[a.id] === a.xp) return { status: 'standard', xp: a.xp };
+  return fromDecision(a.proposalId, state, a.xp);
+}
+
+export function logStatus(l, state, actionsById) {
+  if (!l.proposalId && DEFAULT_XP[l.actionId] === l.xp) return { status: 'standard', xp: l.xp };
+  const pid = l.proposalId || (actionsById ? actionsById.get(l.actionId) : state.actions.find((a) => a.id === l.actionId))?.proposalId;
+  return fromDecision(pid, state, l.xp);
+}
+
 export function computeSheet(state, now = new Date()) {
   const xpBy = new Map();
-  let total = 0;
+  const byId = new Map(state.actions.map((a) => [a.id, a]));
+  let total = 0, pendingXP = 0;
   for (const l of state.logs) {
-    xpBy.set(l.catId, (xpBy.get(l.catId) || 0) + l.xp);
-    total += l.xp;
+    const v = logStatus(l, state, byId);
+    if (v.status === 'pending') pendingXP += l.xp;
+    if (!v.xp) continue;
+    xpBy.set(l.catId, (xpBy.get(l.catId) || 0) + v.xp);
+    total += v.xp;
   }
   const cats = state.categories.map((c) => {
     const xp = xpBy.get(c.id) || 0;
@@ -92,7 +143,7 @@ export function computeSheet(state, now = new Date()) {
   const overall = levelFrom(total, CURVES.overall);
   const dailyIds = state.actions.filter((a) => a.daily).map((a) => a.id);
   return {
-    totalXP: total, overall, cats, dailyIds,
+    totalXP: total, pendingXP, overall, cats, dailyIds,
     streak: streak(state.logs, dailyIds, now),
     rank: rankFor(overall.level),
     className: classFor(cats),

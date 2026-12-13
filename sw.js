@@ -1,8 +1,9 @@
 // Offline-first service worker. Bump CACHE when you deploy changes so clients update.
-const CACHE = 'character-wheel-v1.1.0';
+const CACHE = 'character-wheel-v2.1.0';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/engine.js', './js/store.js', './js/wheel.js', './js/card.js', './js/defaults.js',
+  './js/sync.js', './js/merge.js', './js/firebase-config.js',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-180.png',
 ];
 
@@ -19,7 +20,17 @@ self.addEventListener('message', (e) => { if (e.data === 'skip-waiting') self.sk
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  // The Firebase SDK files are versioned and immutable: cache them so groups load offline.
+  if (url.origin === 'https://www.gstatic.com' && url.pathname.startsWith('/firebasejs/')) {
+    e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => {
+      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
+      return res;
+    })));
+    return;
+  }
+  if (url.origin !== location.origin) return;
   // Navigations (including share links with #c=...) always get the app shell.
   if (req.mode === 'navigate') {
     e.respondWith(fetch(req).catch(() => caches.match('./index.html')));

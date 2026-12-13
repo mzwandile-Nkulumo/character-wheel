@@ -1,0 +1,100 @@
+rules_version = '2';
+// Character Wheel group rules.
+// - Only members can read a group's data; joining requires the group's invite secret.
+// - Each player writes only their own profile, log entries and votes.
+// - Nobody can vote on their own proposal, and votes can only be cast by the voters
+//   snapshotted when the proposal was made.
+// - Private notes are never stored here (the app doesn't send them).
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isMember(gid) {
+      return signedIn() && exists(/databases/$(db)/documents/groups/$(gid)/members/$(me()));
+    }
+    function groupSecret(gid) { return get(/databases/$(db)/documents/groups/$(gid)).data.secret; }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function int(v, lo, hi) { return v is int && v >= lo && v <= hi; }
+
+    // Personal sync space: only the signed-in (non-anonymous) owner.
+    function owner(uid) {
+      return signedIn() && me() == uid && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+    match /users/{uid} {
+      allow read, delete: if owner(uid);
+      allow write: if owner(uid) && request.resource.data.keys().hasOnly(['m', 'at', 'su'])
+        && request.resource.data.m is string && request.resource.data.m.size() < 900000;
+      match /logs/{logId} {
+        allow read, delete: if owner(uid);
+        allow write: if owner(uid) && request.resource.data.keys().hasOnly(['d', 'del', 'at', 'su'])
+          && (!('d' in request.resource.data) || (request.resource.data.d is string && request.resource.data.d.size() < 4000));
+      }
+    }
+
+    match /groups/{gid} {
+      allow get: if isMember(gid);
+      allow list, delete: if false;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['name', 'secret', 'createdBy', 'createdAt'])
+        && request.resource.data.createdBy == me()
+        && str(request.resource.data.name, 40) && request.resource.data.name.size() > 0
+        && request.resource.data.secret is string && request.resource.data.secret.size() >= 16;
+      allow update: if isMember(gid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+        && str(request.resource.data.name, 40) && request.resource.data.name.size() > 0;
+
+      function validMember() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['name', 'motto', 'accent', 'secret', 'sheet', 'cats', 'quests', 'joinedAt', 'updatedAt'])
+          && str(d.name, 40) && str(d.motto, 80) && str(d.accent, 7)
+          && d.sheet is map && d.cats is list && d.cats.size() <= 16 && d.quests is list && d.quests.size() <= 200;
+      }
+      match /members/{uid} {
+        allow read: if isMember(gid);
+        allow create: if signedIn() && uid == me() && request.resource.data.secret == groupSecret(gid) && validMember();
+        allow update: if signedIn() && uid == me() && request.resource.data.secret == resource.data.secret && validMember();
+        allow delete: if signedIn() && uid == me();
+      }
+
+      match /logs/{logId} {
+        allow read: if isMember(gid);
+        allow create: if isMember(gid)
+          && request.resource.data.keys().hasOnly(['uid', 'actionId', 'catId', 'catName', 'name', 'xp', 'date', 't', 'proposalId'])
+          && request.resource.data.uid == me()
+          && str(request.resource.data.name, 40) && str(request.resource.data.catName, 24)
+          && int(request.resource.data.xp, 1, 100) && request.resource.data.t is int;
+        allow delete: if isMember(gid) && resource.data.uid == me();
+        allow update: if false;
+      }
+
+      match /proposals/{pid} {
+        allow read: if isMember(gid);
+        allow create: if isMember(gid)
+          && request.resource.data.keys().hasOnly(['by', 'byName', 'kind', 'catId', 'catName', 'name', 'xp', 'daily', 'voters', 'votes', 'createdAt'])
+          && request.resource.data.by == me()
+          && request.resource.data.kind in ['quest', 'once']
+          && str(request.resource.data.name, 40) && request.resource.data.name.size() > 0
+          && str(request.resource.data.catName, 24) && int(request.resource.data.xp, 1, 100)
+          && request.resource.data.voters is list && request.resource.data.voters.size() <= 50
+          && !(me() in request.resource.data.voters)
+          && request.resource.data.votes == {};
+        allow update: if isMember(gid) && (
+          // cast or change my own vote
+          (me() in resource.data.voters && me() != resource.data.by
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes'])
+            && request.resource.data.votes.diff(resource.data.votes).affectedKeys().hasOnly([me()])
+            && request.resource.data.votes[me()].keys().hasOnly(['ok', 'xp'])
+            && request.resource.data.votes[me()].ok is bool
+            && int(request.resource.data.votes[me()].xp, 1, 100))
+          ||
+          // proposer refreshes the voter list (e.g. someone joined) before anyone has voted
+          (resource.data.by == me() && resource.data.votes.size() == 0
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['voters'])
+            && request.resource.data.voters is list && request.resource.data.voters.size() <= 50
+            && !(me() in request.resource.data.voters))
+        );
+        allow delete: if isMember(gid) && resource.data.by == me();
+      }
+    }
+  }
+}

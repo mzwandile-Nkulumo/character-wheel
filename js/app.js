@@ -2,13 +2,16 @@ import { SPARE_COLORS } from './defaults.js';
 import { load, persist, normalize, uid } from './store.js';
 import {
   computeSheet, dateKey, weekKey, addDays, dailyCounts, latestReview, niceMax,
-  buildShare, encodeShare, decodeShare, extractCode, rankFor,
+  buildShare, sanitizeShare, extractCode, rankFor,
   ACCENT_PRESETS, DEFAULT_ACCENT, onAccent, mixHex, isHex,
+  DEFAULT_XP, decideProposal, questStatus, logStatus,
 } from './engine.js';
 import { wheelSVG, esc } from './wheel.js';
 import { cardPNG } from './card.js';
+import * as sync from './sync.js';
+import { metaOf, hash, mergeStates } from './merge.js';
 
-const VERSION = '1.1.0';
+const VERSION = '2.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -22,6 +25,11 @@ let logLimit = 40;
 let modalRefresh = null;
 let installEvt = null;
 let updateAccepted = false;
+let pendingInvite = null;
+
+// Live group data (Firestore keeps its own offline cache, so this is rebuilt on start).
+const remote = { members: [], proposals: [], logs: [], membersLoaded: false, status: 'off' };
+let unwatch = null, pubTimer = null, flushing = false, kickedOut = false;
 
 // ---------- small helpers ----------
 const clampInt = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
@@ -30,13 +38,289 @@ const bar = (frac, color) =>
 const dot = (c, cls = '') => `<span class="dot ${cls}" style="--c:${c.color}">${esc(c.icon || '')}</span>`;
 const fmtDay = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }); };
 const ago = (sec) => { const d = Math.floor((Date.now() / 1000 - sec) / 86400); return d <= 0 ? 'today' : d === 1 ? 'yesterday' : `${d} days ago`; };
+const agoMs = (ms) => { const m = Math.floor((Date.now() - ms) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ago` : `${Math.floor(m / 1440)}d ago`; };
 const catOf = (id) => state.categories.find((c) => c.id === id);
 const sheet = () => computeSheet(state);
 const vibrate = (p) => { try { navigator.vibrate?.(p); } catch { /* unsupported */ } };
+const myUid = () => sync.uidNow();
+const memberIds = () => new Set(remote.members.map((m) => m.id));
+
+// status pill: standard quests need none
+const PILL = {
+  approved: '<span class="pill ok" title="Agreed by your group">✓ agreed</span>',
+  pending: '<span class="pill wait" title="Waiting for your group to vote">vote</span>',
+  unverified: '<span class="pill wait" title="Needs a group to approve it">vote</span>',
+  rejected: '<span class="pill no" title="Your group rejected this">void</span>',
+};
+const pill = (st) => PILL[st] || '';
+
+function save() { const ok = persist(state); scheduleAccountPush(); return ok; }
 
 function commit() {
-  if (!persist(state)) toast('Storage is full or blocked. Export a backup from Me → Data.');
+  if (!save()) toast('Storage is full or blocked. Export a backup from Me → Data.');
   render();
+  schedulePublish();
+}
+
+
+// ---------- account (sync between my own devices) ----------
+// users/{uid} holds everything but the entries; users/{uid}/logs holds one doc per entry
+// (notes included: this is the owner's private space, never the group's).
+// The "book" remembers what this device last sent/received, so only changes travel.
+const SYNC_KEY = 'character-wheel.sync';
+const acct = { status: 'off', unwatch: null, timer: null, stale: false, orphans: {}, book: null };
+try { const b = JSON.parse(localStorage.getItem(SYNC_KEY)); if (b && b.uid && b.logs) acct.book = b; } catch { /* none yet */ }
+const saveBook = () => { try { localStorage.setItem(SYNC_KEY, JSON.stringify(acct.book)); } catch { /* storage full */ } };
+const newBook = (u) => ({ uid: u, lastSu: 0, metaAt: 0, metaH: '', logs: {} });
+const syncing = () => !!(state.account && acct.book && !acct.stale);
+
+function scheduleAccountPush(ms = 1200) {
+  if (!syncing()) return;
+  clearTimeout(acct.timer);
+  acct.timer = setTimeout(pushAccount, ms);
+}
+
+function pushAccount() {
+  if (!syncing()) return;
+  const b = acct.book, at = Date.now();
+  const m = JSON.stringify(metaOf(state)), mh = hash(m);
+  if (mh !== b.metaH) { sync.pushMeta(b.uid, m, at); b.metaH = mh; b.metaAt = at; }
+  const ups = [], seen = new Set();
+  for (const l of state.logs) {
+    seen.add(l.id);
+    const h = hash(JSON.stringify(l));
+    if (b.logs[l.id]?.[0] !== h) { ups.push(l); b.logs[l.id] = [h, at]; }
+  }
+  // only tombstone entries this device actually had (a hash), not ones still waiting for their area
+  const dels = Object.keys(b.logs).filter((id) => !seen.has(id) && b.logs[id][0] && !acct.orphans[id]);
+  for (const id of dels) b.logs[id] = [null, at];
+  if (ups.length || dels.length) sync.pushLogs(b.uid, ups, dels, at);
+  saveBook();
+}
+
+function rehash(ids) {
+  for (const l of state.logs) if (ids.has(l.id) && acct.book.logs[l.id]) acct.book.logs[l.id][0] = hash(JSON.stringify(l));
+}
+
+function applyRemoteMeta(d) {
+  const b = acct.book;
+  if (!b || !(d.at > b.metaAt) || typeof d.m !== 'string') return;
+  let m;
+  try { m = JSON.parse(d.m); } catch { return; }
+  const prevGroup = state.group?.id;
+  const orphanIds = new Set(Object.keys(acct.orphans));
+  state = normalize({ ...m, logs: [...state.logs, ...Object.values(acct.orphans)], account: state.account });
+  for (const l of state.logs) delete acct.orphans[l.id];
+  rehash(orphanIds);
+  b.metaAt = d.at;
+  b.metaH = hash(JSON.stringify(metaOf(state)));
+  persist(state); saveBook();
+  if (state.group?.id !== prevGroup) { stopGroup(); if (state.group) startGroup(); }
+  schedulePublish();
+  refresh();
+}
+
+function applyRemoteLogs(changes) {
+  const b = acct.book;
+  if (!b) return;
+  const touched = new Set();
+  let removed = false;
+  for (const c of changes) {
+    b.lastSu = Math.max(b.lastSu, c.suMs || 0);
+    if (c.at <= (b.logs[c.id]?.[1] ?? -1)) continue; // my own write coming back, or older than what I have
+    const i = state.logs.findIndex((l) => l.id === c.id);
+    if (c.del) {
+      if (i >= 0) { state.logs.splice(i, 1); removed = true; }
+      delete acct.orphans[c.id];
+      b.logs[c.id] = [null, c.at];
+    } else {
+      let l;
+      try { l = JSON.parse(c.d); } catch { continue; }
+      if (i >= 0) state.logs[i] = l; else state.logs.push(l);
+      b.logs[c.id] = ['', c.at];
+      touched.add(c.id);
+    }
+  }
+  if (touched.size || removed) {
+    const want = state.logs.filter((l) => touched.has(l.id));
+    state = normalize(state);
+    const kept = new Set(state.logs.map((l) => l.id));
+    for (const l of want) if (!kept.has(l.id)) acct.orphans[l.id] = l; // its area hasn't arrived yet
+    rehash(touched);
+    persist(state);
+    schedulePublish();
+    refresh();
+  }
+  saveBook();
+}
+
+function stopAccount() {
+  acct.unwatch?.();
+  acct.unwatch = null;
+  clearTimeout(acct.timer);
+  acct.status = 'off';
+}
+
+async function startAccount() {
+  if (!state.account || !sync.configured()) return;
+  stopAccount();
+  acct.status = 'connecting';
+  try {
+    const u = await sync.authUser();
+    if (!u || u.anon) { acct.stale = true; acct.status = 'off'; refresh(); return; }
+    acct.stale = false;
+    if (acct.book?.uid !== u.uid) { acct.book = newBook(u.uid); saveBook(); }
+    acct.unwatch = await sync.watchAccount(u.uid, acct.book.lastSu, {
+      onMeta: (d) => { acct.status = 'live'; applyRemoteMeta(d); refresh(); },
+      onLogs: applyRemoteLogs,
+      onError: (e) => { acct.status = 'offline'; console.warn('[account]', e.code || e.message); refresh(); },
+    });
+    acct.status = 'live';
+    scheduleAccountPush(0);
+  } catch (e) {
+    acct.status = 'offline';
+    console.warn('[account]', e.message);
+  }
+  refresh();
+}
+
+const ACCOUNT_ERRORS = {
+  'auth/email-already-in-use': 'That email already has an account. Use Sign in instead.',
+  'auth/credential-already-in-use': 'That email already has an account. Use Sign in instead.',
+  'auth/invalid-credential': 'Wrong email or password.',
+  'auth/invalid-login-credentials': 'Wrong email or password.',
+  'auth/wrong-password': 'Wrong email or password.',
+  'auth/user-not-found': 'Wrong email or password.',
+  'auth/invalid-email': "That email address doesn't look right.",
+  'auth/missing-password': 'Type your password.',
+  'auth/weak-password': 'Use a password of at least 6 characters.',
+  'auth/too-many-requests': 'Too many attempts. Wait a few minutes and try again.',
+  'auth/network-request-failed': "Couldn't reach the account server. Check your connection.",
+  'auth/operation-not-allowed': "Email accounts aren't switched on for this app yet (Firebase → Authentication → Email/Password).",
+  'not-configured': "This copy of the app isn't connected to a server.",
+  timeout: "Couldn't reach the account server. Check your connection.",
+};
+const accountError = (e) => ACCOUNT_ERRORS[e.code || e.message] || `Something went wrong (${e.code || e.message}).`;
+
+function openAccount(mode = 'create', email = state.account?.email || '') {
+  const signin = mode === 'signin';
+  const n = state.logs.length;
+  const choice = signin && n ? `<fieldset class="choice"><legend class="small">This device already has ${n} entr${n === 1 ? 'y' : 'ies'}</legend>
+      <label class="row gap"><input type="radio" name="mode" value="merge" checked> Add them to my account</label>
+      <label class="row gap"><input type="radio" name="mode" value="replace"> Discard them and use my account's data</label></fieldset>` : '';
+  openModal(`<form id="acct" class="form">
+    <div class="eyebrow">// ACCOUNT</div>
+    <h2>${signin ? 'Sign in' : 'Create an account'}</h2>
+    <p class="muted small">${signin ? 'Bring your character to this device. It stays in sync with your other devices from now on.'
+      : 'Keep your character in sync across your phone, laptop and tablet. Your group, votes and history come with you.'}</p>
+    <label>Email<input name="email" type="email" required maxlength="120" autocomplete="email" value="${esc(email)}"></label>
+    <label>Password<input name="pw" type="password" required minlength="6" autocomplete="${signin ? 'current-password' : 'new-password'}"></label>
+    ${choice}
+    <p class="err small" role="alert" hidden></p>
+    <button class="btn primary wide">${signin ? 'Sign in' : 'Create account'}</button>
+    <div class="row between wrap">
+      <button type="button" class="btn ghost sm" data-act="account" data-mode="${signin ? 'create' : 'signin'}">${signin ? 'New here? Create an account' : 'I already have an account'}</button>
+      ${signin ? '<button type="button" class="btn ghost sm" data-act="pw-reset">Forgot password?</button>' : ''}
+    </div>
+    <p class="faint small">Your data is stored privately under your account in this app's Firebase project. Your group never sees your notes.</p>
+  </form>`);
+  const f = $('#acct');
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const err = f.querySelector('.err'), btn = f.querySelector('.btn.primary');
+    const em = f.elements.namedItem('email').value.trim(), pw = f.elements.namedItem('pw').value;
+    const how = f.querySelector('input[name="mode"]:checked')?.value || 'replace';
+    err.hidden = true; btn.disabled = true; btn.textContent = signin ? 'Signing in…' : 'Creating…';
+    try {
+      if (signin) await signInAccount(em, pw, how); else await createAccount(em, pw);
+    } catch (x) {
+      console.warn('[account]', x.code || x.message);
+      err.textContent = accountError(x); err.hidden = false;
+      btn.disabled = false; btn.textContent = signin ? 'Sign in' : 'Create account';
+    }
+  };
+}
+
+async function createAccount(email, pw) {
+  const u = await sync.createAccount(email, pw);
+  state.account = { email: u.email || email };
+  acct.book = newBook(u.uid); acct.stale = false;
+  persist(state); saveBook();
+  await startAccount();
+  pushAccount();
+  closeModal(); render();
+  toast('Account created. Sign in with it on your other devices.');
+}
+
+async function signInAccount(email, pw, how) {
+  await sync.verifyCredentials(email, pw); // fail fast, before touching anything on this device
+  // This device's anonymous identity is about to be replaced: leave its group as that identity.
+  if (state.group) await sync.leaveGroup(state.group.id).catch(() => {});
+  stopGroup(); stopAccount();
+  state.group = null;
+  await sync.flushWrites(5000);
+  const u = await sync.signIn(email, pw);
+  const r = await sync.pullAccount(u.uid);
+  let meta = null;
+  try { meta = r.meta ? JSON.parse(r.meta) : null; } catch { /* corrupt: treat as empty */ }
+  state = how === 'merge' || !meta ? mergeStates(state, meta, r.logs) : normalize({ ...meta, logs: r.logs });
+  state.account = { email: u.email || email };
+  const b = newBook(u.uid);
+  b.lastSu = r.lastSu; b.metaAt = r.metaAt;
+  const pulled = new Set(r.logs.map((l) => l.id));
+  for (const [id, at] of Object.entries(r.ats)) b.logs[id] = [pulled.has(id) ? '' : null, at];
+  acct.book = b; acct.stale = false; acct.orphans = {};
+  rehash(pulled);
+  persist(state); saveBook();
+  await startAccount();
+  pushAccount();
+  if (state.group) startGroup();
+if (state.account) startAccount();
+window.addEventListener('online', () => scheduleAccountPush(0));
+  closeModal(); tab = 'sheet'; render();
+  if (!state.profile.onboarded) onboarding();
+  toast(`Signed in. Welcome back${state.profile.name ? `, ${state.profile.name}` : ''}.`);
+}
+
+async function signOutAccount(ask = true) {
+  if (ask && !confirm('Sign out on this device? Your account keeps everything. This device starts fresh.')) return false;
+  pushAccount();
+  if (!(await sync.flushWrites(8000)) && !confirm("Some changes haven't reached your account yet (you look offline). Sign out anyway and lose them?")) return false;
+  stopAccount(); stopGroup();
+  await sync.signOutAccount().catch((e) => console.warn('[account]', e.message));
+  try { localStorage.removeItem(SYNC_KEY); } catch { /* blocked */ }
+  acct.book = null;
+  state = normalize({});
+  persist(state);
+  location.reload();
+  return true;
+}
+
+async function forgotPassword() {
+  const em = $('#acct')?.elements.namedItem('email').value.trim();
+  if (!em) { toast('Type your email first'); return; }
+  try { await sync.resetPassword(em); toast('If that email has an account, a reset link is on its way.'); } catch (e) { toast(accountError(e)); }
+}
+
+function accountCard() {
+  if (!sync.configured()) return '';
+  const a = state.account;
+  if (a && !acct.stale) {
+    const st = { live: '<span class="pill ok">synced</span>', connecting: '<span class="pill wait">connecting</span>', offline: '<span class="pill wait">offline, will sync</span>' }[acct.status] || '';
+    return `<section class="card" id="account-card"><div class="row between"><h2>Account</h2>${st}</div>
+      <p class="small">Signed in as <b class="acct-email">${esc(a.email)}</b></p>
+      <p class="muted small">Your character, quests, check-ins and private notes sync to every device signed in to this account. Your group still only sees your wheel, quests and the last 30 days of entries, never your notes.</p>
+      <button class="btn ghost" data-act="sign-out">Sign out on this device</button></section>`;
+  }
+  if (a) {
+    return `<section class="card" id="account-card"><h2>Account</h2>
+      <p class="muted small">You were signed out of <b>${esc(a.email)}</b>. Sign in again to keep syncing.</p>
+      <button class="btn primary" data-act="account" data-mode="signin">Sign in</button></section>`;
+  }
+  return `<section class="card" id="account-card"><h2>Account</h2>
+    <p class="muted small">Using more than one device? Create an account to sync your progress between them. Without one, everything stays in this browser only.</p>
+    <div class="row gap wrap"><button class="btn primary" data-act="account" data-mode="create">Create account</button>
+    <button class="btn ghost" data-act="account" data-mode="signin">Sign in</button></div></section>`;
 }
 
 // ---------- toast ----------
@@ -47,7 +331,7 @@ function toast(msg, action) {
   el.classList.add('show');
   if (action) $('#toast-act').onclick = () => { el.classList.remove('show'); action.fn(); };
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), action ? 5000 : 2600);
+  toastTimer = setTimeout(() => el.classList.remove('show'), action ? 5000 : 3000);
 }
 
 // ---------- modal ----------
@@ -60,6 +344,236 @@ function closeModal() { modalRefresh = null; if (dialog.open) dialog.close(); }
 dialog.addEventListener('click', (e) => { if (e.target === dialog) closeModal(); });
 dialog.addEventListener('close', () => { modalRefresh = null; if (!state.profile.onboarded) setTimeout(onboarding, 50); });
 
+// ---------- proposals (any quest that isn't a standard one) ----------
+function queueProposal(fields) {
+  const pid = uid();
+  state.outbox[pid] = { ...fields, createdAt: Date.now() };
+  return pid;
+}
+
+// Older data: custom quests/entries made before groups existed get proposals now.
+function proposeUnverified() {
+  let n = 0;
+  for (const a of state.actions) {
+    if (questStatus(a, state).status === 'unverified') { a.proposalId = queueProposal({ kind: 'quest', catId: a.catId, name: a.name, xp: a.xp, daily: a.daily }); n++; }
+  }
+  const ids = new Set(state.actions.map((a) => a.id));
+  for (const l of state.logs) {
+    if (!ids.has(l.actionId) && logStatus(l, state).status === 'unverified') { l.proposalId = queueProposal({ kind: 'once', catId: l.catId, name: l.name, xp: l.xp, daily: false }); n++; }
+  }
+  return n;
+}
+
+async function flushOutbox() {
+  if (flushing || !state.group || !remote.membersLoaded || !Object.keys(state.outbox).length) return;
+  flushing = true;
+  try {
+    const me = myUid();
+    const voters = [...memberIds()].filter((u) => u !== me);
+    for (const [pid, p] of Object.entries(state.outbox)) {
+      if (remote.proposals.some((x) => x.id === pid)) { delete state.outbox[pid]; continue; }
+      const c = catOf(p.catId);
+      try {
+        await sync.propose(state.group.id, pid, {
+          byName: (state.profile.name || 'Player').slice(0, 40), kind: p.kind, catId: p.catId, catName: (c?.name || 'Area').slice(0, 24),
+          name: p.name, xp: p.xp, daily: p.daily, voters, createdAt: p.createdAt,
+        });
+        delete state.outbox[pid];
+      } catch (e) {
+        if (e.code === 'permission-denied') { delete state.outbox[pid]; console.warn('[council] proposal refused', pid); } else break;
+      }
+    }
+  } finally {
+    flushing = false;
+    save();
+  }
+}
+
+// Turn decided votes into local XP, keep voter lists current, celebrate approvals.
+function reconcile() {
+  const me = myUid();
+  if (!me || !remote.membersLoaded || !state.group) return;
+  const ids = memberIds();
+  const before = sheet();
+  let changed = false;
+  for (const p of remote.proposals) {
+    if (p.by !== me) continue;
+    const d = decideProposal(p, ids);
+    if (d.status !== 'pending' && !state.decisions[p.id]) {
+      state.decisions[p.id] = d.status === 'approved' ? { status: 'approved', xp: d.xp } : { status: 'rejected', xp: 0 };
+      changed = true;
+      toast(d.status === 'approved' ? `Your group approved “${p.name}” at +${d.xp} XP` : `Your group rejected “${p.name}”`);
+    }
+    if (d.status === 'pending' && !Object.keys(p.votes || {}).length) {
+      const others = [...ids].filter((u) => u !== me).sort();
+      if (others.join() !== [...(p.voters || [])].sort().join()) sync.setVoters(state.group.id, p.id, others);
+    }
+  }
+  if (changed) {
+    save();
+    const after = sheet();
+    if (after.overall.level > before.overall.level) levelUp(before, after);
+    schedulePublish(0);
+  }
+}
+
+// ---------- group sync ----------
+function memberPayload(S = sheet()) {
+  const r2 = (n) => Math.round(n * 100) / 100;
+  return {
+    name: (state.profile.name || 'Player').slice(0, 40), motto: (state.profile.motto || '').slice(0, 80), accent: state.settings.accent,
+    sheet: { l: S.overall.level, f: r2(S.overall.frac), x: S.totalXP, p: S.pendingXP, s: S.streak, k: S.className, r: S.rank },
+    cats: S.cats.map((c) => ({ n: c.name, c: c.color, i: c.icon || '', v: r2(c.value), x: c.xp })),
+    quests: state.actions.slice(0, 200).map((a) => {
+      const q = questStatus(a, state);
+      return { id: a.id, n: a.name, c: catOf(a.catId)?.name || '', x: q.status === 'approved' ? q.xp : a.xp, d: a.daily, st: q.status };
+    }),
+  };
+}
+
+function schedulePublish(ms = 1500) {
+  if (!state.group || !sync.configured() || kickedOut) return;
+  clearTimeout(pubTimer);
+  pubTimer = setTimeout(() => { if (state.group) sync.publishMember(state.group.id, memberPayload()); }, ms);
+}
+
+const remoteLog = (l) => ({ ...l, catName: (catOf(l.catId)?.name || 'Area').slice(0, 24) });
+
+function pushRecentLogs() {
+  const since = Date.now() - 30 * 864e5;
+  for (const l of state.logs) if (l.t >= since) sync.pushLog(state.group.id, remoteLog(l));
+}
+
+function stopGroup() {
+  unwatch?.();
+  unwatch = null;
+  Object.assign(remote, { members: [], proposals: [], logs: [], membersLoaded: false, status: 'off' });
+}
+
+async function startGroup() {
+  if (!state.group || !sync.configured()) return;
+  stopGroup();
+  kickedOut = false;
+  remote.status = 'connecting';
+  const gid = state.group.id;
+  try {
+    unwatch = await sync.watchGroup(gid, {
+      onGroup: (g) => { if (g?.name && state.group && g.name !== state.group.name) { state.group.name = g.name; save(); } refresh(); },
+      onMembers: (ms) => {
+        remote.members = ms; remote.membersLoaded = true; remote.status = 'live';
+        reconcile(); flushOutbox(); refresh();
+      },
+      onProposals: (ps) => { remote.proposals = ps; reconcile(); refresh(); },
+      onLogs: (ls) => { remote.logs = ls; refresh(); },
+      onError: (e) => {
+        if (e.code === 'permission-denied') kicked();
+        else { remote.status = 'offline'; refresh(); }
+      },
+    });
+    schedulePublish(0);
+  } catch (e) {
+    remote.status = 'offline';
+    console.warn('[group]', e.message);
+    refresh();
+  }
+}
+
+// Our membership vanished (left on another device, or the group was reset).
+function kicked() {
+  if (kickedOut || !state.group) return;
+  kickedOut = true;
+  const name = state.group.name;
+  stopGroup();
+  state.group = null;
+  save();
+  render();
+  toast(`You're no longer a member of ${name}`);
+}
+
+// Live group updates must not redraw under someone who is typing or mid-tap
+// (a redraw between pointerdown and click would swallow the tap). Catch up afterwards.
+let deferred = false, pressing = false;
+function refresh() {
+  const a = document.activeElement;
+  const typing = a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && (view.contains(a) || modalBody.contains(a));
+  if (typing || pressing) { deferred = true; return; }
+  render();
+}
+const flushDeferred = () => { if (deferred) { deferred = false; setTimeout(refresh, 0); } };
+document.addEventListener('focusout', flushDeferred);
+document.addEventListener('pointerdown', () => { pressing = true; }, true);
+for (const ev of ['pointerup', 'pointercancel']) {
+  document.addEventListener(ev, () => { pressing = false; setTimeout(flushDeferred, 50); }, true);
+}
+
+async function enterGroup(g, how) {
+  state.group = g;
+  kickedOut = false;
+  const n = proposeUnverified();
+  save();
+  await startGroup();
+  pushRecentLogs();
+  schedulePublish(0);
+  tab = 'group';
+  render();
+  toast(how === 'created' ? `${g.name} created. Invite your people!` : `You joined ${g.name}${n ? ` · ${n} custom quest${n === 1 ? '' : 's'} sent for approval` : ''}`);
+}
+
+function groupError(e) {
+  if (e.message === 'timeout') return "Couldn't reach the group server. Check your connection and try again.";
+  if (e.code === 'permission-denied') return 'That invite is invalid. Ask for a fresh link.';
+  if (e.message === 'not-configured') return "This copy of the app isn't connected to a group server.";
+  return `Something went wrong (${e.code || e.message}).`;
+}
+
+async function createGroup(name) {
+  try {
+    const g = await sync.createGroup(name.slice(0, 40), memberPayload());
+    await enterGroup(g, 'created');
+  } catch (e) { toast(groupError(e)); }
+}
+
+async function joinGroup(gid, secret) {
+  try {
+    if (state.group && state.group.id !== gid) { await sync.leaveGroup(state.group.id).catch(() => {}); stopGroup(); }
+    const g = await sync.joinGroup(gid, secret, memberPayload());
+    await enterGroup(g, 'joined');
+  } catch (e) { toast(groupError(e)); }
+}
+
+async function leaveGroup() {
+  const g = state.group;
+  if (!g || !confirm(`Leave ${g.name}? Your entries stay on this phone. Your votes stay counted.`)) return;
+  try { await sync.leaveGroup(g.id); } catch (e) { if (e.code !== 'permission-denied') { toast(groupError(e)); return; } }
+  stopGroup();
+  state.group = null;
+  commit();
+  toast(`You left ${g.name}`);
+}
+
+const inviteURL = () => `${location.origin}${location.pathname}${location.search}#g=${state.group.id}.${state.group.secret}`;
+
+function parseInvite(text) {
+  const m = String(text || '').match(/[#&?]g=([\w-]{4,60})\.([\w-]{16,80})/);
+  return m ? { gid: m[1], secret: m[2] } : null;
+}
+
+function openInvite(inv) {
+  if (!sync.configured()) { toast("This copy of the app isn't connected to a group server."); return; }
+  if (!state.profile.onboarded) { pendingInvite = inv; onboarding(); return; }
+  if (state.group?.id === inv.gid) { tab = 'group'; render(); toast(`You're already in ${state.group.name}`); return; }
+  openModal(`<div class="mhead"><div><div class="eyebrow">// GROUP INVITE</div><h2>Join this group?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+    <p class="muted">Members will see your <b>wheel, levels, quest list</b> and your <b>quest log from the last 30 days</b>. Your notes stay private on this phone.</p>
+    <p class="muted small">New quests and XP changes need the group's approval. Once a majority agrees, a quest earns XP.</p>
+    ${state.group ? `<p class="warn small">You'll leave ${esc(state.group.name)} (one group at a time).</p>` : ''}
+    <div class="row gap end mt"><button class="btn ghost" data-act="close">Not now</button><button class="btn primary" id="join-go">Join group</button></div>`);
+  $('#join-go').onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = 'Joining…';
+    await joinGroup(inv.gid, inv.secret);
+    closeModal();
+  };
+}
+
 // ---------- logging ----------
 function addLog(entry) {
   const before = sheet();
@@ -68,20 +582,27 @@ function addLog(entry) {
   state.logs.push(log);
   if (state.logs.length === 1) navigator.storage?.persist?.();
   commit();
+  if (state.group) sync.pushLog(state.group.id, remoteLog(log));
+  flushOutbox();
   const after = sheet();
   const undo = { label: 'Undo', fn: () => removeLog(log.id, true) };
+  const st = logStatus(log, state);
   const cb = before.cats.find((c) => c.id === log.catId), ca = after.cats.find((c) => c.id === log.catId);
-  if (after.overall.level > before.overall.level) { vibrate([40, 60, 90]); levelUp(before, after); }
+  if (st.status === 'pending') { vibrate(15); toast(`${log.name} logged. +${log.xp} XP once ${state.group ? 'your group approves' : 'a group approves'}`, undo); }
+  else if (after.overall.level > before.overall.level) { vibrate([40, 60, 90]); levelUp(before, after); }
   else if (ca && cb && ca.level > cb.level) { vibrate([30, 40, 30]); toast(`${ca.icon} ${ca.name} reached Lv ${ca.level}!`, undo); }
-  else { vibrate(15); toast(`+${log.xp} XP · ${log.name}`, undo); }
+  else { vibrate(15); toast(`+${st.xp} XP · ${log.name}`, undo); }
 }
 function logAction(id, note = '') {
   const a = state.actions.find((x) => x.id === id);
-  if (a) addLog({ actionId: a.id, catId: a.catId, name: a.name, xp: a.xp, note });
+  if (!a) return;
+  if (questStatus(a, state).status === 'rejected') { toast('Your group rejected this quest. Edit its XP to propose it again.'); return; }
+  addLog({ actionId: a.id, catId: a.catId, name: a.name, xp: a.xp, note });
 }
 function removeLog(id, silent) {
   state.logs = state.logs.filter((l) => l.id !== id);
   commit();
+  if (state.group) sync.removeLog(state.group.id, id);
   if (!silent) toast('Entry removed');
 }
 function levelUp(before, after) {
@@ -103,9 +624,14 @@ function applyTheme(accent = state.settings.accent) {
   root.style.setProperty('--on-accent', onAccent(accent));
 }
 
-// a friend's wheel is drawn in the colour they chose
+// a member's wheel is drawn in the colour they chose
 const friendStroke = (p) => mixHex(p.a || DEFAULT_ACCENT, '#ffffff', 0.3);
 const friendFill = (p) => `${p.a || DEFAULT_ACCENT}47`;
+
+const needsMyVote = (p, d = decideProposal(p, memberIds())) => {
+  const me = myUid();
+  return me && p.by !== me && (p.voters || []).includes(me) && !p.votes?.[me] && d.status === 'pending';
+};
 
 function render() {
   applyTheme();
@@ -113,7 +639,10 @@ function render() {
   $('#top-meta').innerHTML = state.profile.onboarded
     ? `<span class="chip">LV ${S.overall.level}</span>${S.streak ? `<span class="chip warn">▲ ${S.streak}</span>` : ''}` : '';
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
-  view.innerHTML = ({ sheet: viewSheet, quests: viewQuests, party: viewParty, me: viewMe })[tab](S);
+  const votes = state.group ? remote.proposals.filter((p) => needsMyVote(p)).length : 0;
+  const badge = $('.tabs .tbadge');
+  if (badge) { badge.textContent = votes || ''; badge.hidden = !votes; }
+  view.innerHTML = ({ sheet: viewSheet, quests: viewQuests, group: viewGroup, me: viewMe })[tab](S);
   if (dialog.open && modalRefresh) modalRefresh();
 }
 
@@ -121,7 +650,7 @@ function heroHTML(S) {
   const P = state.profile;
   const av = P.avatar ? `<img class="avatar" src="${esc(P.avatar)}" alt="">` : `<div class="avatar glyph">${esc((P.name || '?')[0].toUpperCase())}</div>`;
   return `<section class="card hero">${av}<div class="hero-info">
-    <div class="row between"><div class="lv">LV ${S.overall.level}</div><div class="muted">${S.totalXP} XP</div></div>
+    <div class="row between"><div class="lv">LV ${S.overall.level}</div><div class="muted">${S.totalXP} XP${S.pendingXP ? ` <span class="pill wait" title="Waiting for group approval">+${S.pendingXP} pending</span>` : ''}</div></div>
     <div class="name">${esc((P.name || 'Player').toUpperCase())}</div>
     <div class="sub"><span class="accent">${esc(S.rank)}</span> · ${esc(S.className)}${S.streak ? ` · <span class="warn">▲ ${S.streak}-day streak</span>` : ''}</div>
     <div class="row gap mt">${bar(S.overall.frac)}<span class="muted small nowrap">${S.overall.into}/${S.overall.need}</span></div>
@@ -179,23 +708,35 @@ function heatmapHTML(counts, nDaily) {
 }
 
 function qbtn(a, c) {
-  return `<button class="qbtn" data-act="log" data-id="${esc(a.id)}" style="--c:${c.color}"><span>${esc(a.name)}</span><b>+${a.xp}</b></button>`;
+  const q = questStatus(a, state);
+  const xp = q.status === 'approved' ? q.xp : a.xp;
+  const cls = q.status === 'pending' || q.status === 'unverified' ? 'pending' : q.status === 'rejected' ? 'rejected' : '';
+  return `<button class="qbtn ${cls}" data-act="log" data-id="${esc(a.id)}" style="--c:${c.color}" ${cls === 'rejected' ? 'aria-disabled="true"' : ''}
+    title="${cls === 'pending' ? 'Waiting for group approval' : cls === 'rejected' ? 'Rejected by your group' : ''}"><span>${esc(a.name)}</span><b>+${xp}${cls === 'pending' ? '?' : ''}</b></button>`;
+}
+
+function xpCell(l) {
+  const st = logStatus(l, state);
+  if (st.status === 'standard' || st.status === 'approved') return `<b class="accent">+${st.xp}</b>${st.status === 'approved' ? pill('approved') : ''}`;
+  if (st.status === 'rejected') return `<b class="faint strike">+${l.xp}</b>${pill('rejected')}`;
+  return `<b class="muted">+${l.xp}?</b>${pill('pending')}`;
 }
 
 function logRow(l) {
   const c = catOf(l.catId) || { color: '#888', icon: '?' };
   const time = new Date(l.t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  return `<li class="logrow">${dot(c, 'sm')}<div class="grow"><div>${esc(l.name)}</div>${l.note ? `<div class="muted small">${esc(l.note)}</div>` : ''}</div>
-    <span class="muted small">${time}</span><b class="accent">+${l.xp}</b>
-    <button class="icon-btn" data-act="note-log" data-id="${esc(l.id)}" aria-label="Edit note">✎</button>
+  return `<li class="logrow">${dot(c, 'sm')}<div class="grow"><div>${esc(l.name)}</div>${l.note ? `<div class="muted small">🔒 ${esc(l.note)}</div>` : ''}</div>
+    <span class="muted small">${time}</span>${xpCell(l)}
+    <button class="icon-btn" data-act="note-log" data-id="${esc(l.id)}" aria-label="Edit private note">✎</button>
     <button class="icon-btn" data-act="del-log" data-id="${esc(l.id)}" aria-label="Delete entry">✕</button></li>`;
 }
 
 function viewQuests(S) {
   const today = dateKey();
-  const doneToday = new Set(state.logs.filter((l) => l.date === today).map((l) => l.actionId));
+  const todays = state.logs.filter((l) => l.date === today);
+  const doneToday = new Set(todays.map((l) => l.actionId));
   const daily = state.actions.filter((a) => a.daily);
-  const todayXP = state.logs.filter((l) => l.date === today).reduce((a, l) => a + l.xp, 0);
+  const todayXP = todays.reduce((a, l) => a + logStatus(l, state).xp, 0);
   const logs = state.logs.filter((l) => logFilter === 'all' || l.catId === logFilter).slice().reverse();
   const shown = logs.slice(0, logLimit);
   let lastDate = '', book = '';
@@ -208,12 +749,13 @@ function viewQuests(S) {
   return `<section class="card">
     <div class="row between"><h2>Today</h2><span class="accent">+${todayXP} XP</span></div>
     <p class="muted small">${fmtDay(today)} · ${daily.filter((a) => doneToday.has(a.id)).length}/${daily.length} daily habits${S.streak ? ` · ▲ ${S.streak}-day streak` : ''}</p>
-    <div class="chips">${daily.map((a) => { const c = catOf(a.catId); const on = doneToday.has(a.id);
+    <div class="chips">${daily.map((a) => { const c = catOf(a.catId); const on = doneToday.has(a.id); const q = questStatus(a, state);
       return `<button class="hchip ${on ? 'on' : ''}" data-act="toggle-daily" data-id="${esc(a.id)}" style="--c:${c.color}" aria-pressed="${on}">
-        <span class="box">${on ? '■' : '□'}</span>${esc(a.name)} <small>+${a.xp}</small></button>`; }).join('') || '<p class="muted">No daily habits yet. Mark a quest as “daily” in Me → Categories.</p>'}</div>
+        <span class="box">${on ? '■' : '□'}</span>${esc(a.name)} <small>+${q.status === 'approved' ? q.xp : a.xp}${q.status === 'pending' ? '?' : ''}</small></button>`; }).join('') || '<p class="muted">No daily habits yet. Mark a quest as “daily” in Me → Categories.</p>'}</div>
   </section>
   <section class="card">
     <div class="row between"><h2>Quests</h2><button class="btn ghost sm" data-act="custom">+ Custom</button></div>
+    <p class="muted small">Quests marked <b>?</b> are waiting for your group's vote. They earn XP once approved.</p>
     ${S.cats.map((c) => { const acts = state.actions.filter((a) => a.catId === c.id && !a.daily);
       return `<div class="qcat"><button class="qhead" data-act="open-cat" data-id="${esc(c.id)}">${dot(c, 'sm')}<b>${esc(c.name)}</b><span class="muted small">Lv ${c.level} · ${c.into}/${c.need}</span></button>
       <div class="qgrid">${acts.map((a) => qbtn(a, c)).join('')}<button class="qbtn add" data-act="custom" data-cat="${esc(c.id)}" style="--c:${c.color}">+ other</button></div></div>`; }).join('')}
@@ -226,88 +768,180 @@ function viewQuests(S) {
   </section>`;
 }
 
-// ----- party / sharing -----
+// ----- group -----
 function myPayload(S = sheet()) { return buildShare(state, S, { includeRatings: state.settings.shareRatings }); }
-function shareURL(p = myPayload()) { return `${location.origin}${location.pathname}#c=${encodeShare(p)}`; }
 
-function friendCard(p, { self = false, compact = false } = {}) {
+// member doc -> card payload, validated like any untrusted input
+function memberAsCard(m) {
+  const sh = m.sheet || {};
+  return sanitizeShare({
+    v: 1, id: m.id, n: m.name, m: m.motto, a: m.accent, l: sh.l, f: sh.f, x: sh.x, s: sh.s, k: sh.k, r: sh.r,
+    t: Math.floor((m.updatedAt || 0) / 1000), c: (m.cats || []).map((c) => [c.n, c.c, c.i, c.v]),
+  });
+}
+
+function friendCard(p, { compact = false, note = '' } = {}) {
   const max = niceMax(Math.max(...p.c.map((c) => c[3])));
   const series = [{ values: p.c.map((c) => c[3] / max), stroke: friendStroke(p), fill: friendFill(p), dots: true }];
-  if (p.w) series.push({ values: p.w.map((v) => (v || 0) / 10), stroke: 'var(--warn)', dashed: true, width: 1.5 });
   return `<div class="fcard ${compact ? 'compact' : ''}">
     <div class="fwheel">${wheelSVG({ axes: p.c.map(([n, color, , v]) => ({ label: n, sub: `Lv ${Math.floor(v)}`, color })), series, labels: !compact })}</div>
     <div class="finfo">
       <div class="row between"><b class="fname">${esc(p.n)}</b><span class="lv sm">LV ${p.l}</span></div>
       <div class="accent small">${esc(p.r || rankFor(p.l))} · ${esc(p.k)}</div>
-      <div class="muted small">${p.x} XP${p.s ? ` · ▲ ${p.s}-day streak` : ''} · ${self ? 'live preview' : `updated ${ago(p.t)}`}</div>
+      <div class="muted small">${p.x} XP${p.s ? ` · ▲ ${p.s}-day streak` : ''}${note ? ` · ${note}` : ''}</div>
       ${p.m && !compact ? `<div class="motto">“${esc(p.m)}”</div>` : ''}
     </div></div>`;
 }
 
-function viewParty(S) {
-  const p = myPayload(S);
-  const party = state.party.slice().sort((a, b) => b.p.l - a.p.l);
-  return `<section class="card">
-    <h2>Your card</h2>
-    <p class="muted small">This is <b>exactly</b> what friends see: levels, rank, class and streak. Your quests, notes and history never leave this device.</p>
-    ${friendCard(p, { self: true })}
-    <label class="chk mt"><input type="checkbox" data-chg="share-ratings" ${state.settings.shareRatings ? 'checked' : ''}> include my weekly self-ratings</label>
+const tally = (d) => (d.waiting ? 'waiting for members to join' : `${d.yes}/${d.need} yes needed · ${d.no} no`);
+const memberName = (id) => (id === myUid() ? 'You' : remote.members.find((m) => m.id === id)?.name || 'A former member');
+
+function remoteLogStatus(l) {
+  if (!l.proposalId && DEFAULT_XP[l.actionId] === l.xp) return { status: 'standard', xp: l.xp };
+  if (l.proposalId) {
+    const p = remote.proposals.find((x) => x.id === l.proposalId);
+    if (!p) return { status: 'pending', xp: 0 };
+    const d = decideProposal(p, memberIds());
+    return d.status === 'approved' ? { status: 'approved', xp: d.xp } : { status: d.status, xp: 0 };
+  }
+  const q = remote.members.find((m) => m.id === l.uid)?.quests?.find((x) => x.id === l.actionId);
+  return q ? { status: q.st, xp: ['standard', 'approved'].includes(q.st) ? q.x : 0 } : { status: 'unverified', xp: 0 };
+}
+
+function remoteXP(l) {
+  const st = remoteLogStatus(l);
+  if (st.status === 'standard' || st.status === 'approved') return `<b class="accent">+${st.xp}</b>`;
+  if (st.status === 'rejected') return `<b class="faint strike">+${l.xp}</b>${pill('rejected')}`;
+  return `<b class="muted">+${l.xp}?</b>${pill('pending')}`;
+}
+
+function voteCard(p, d) {
+  const color = remote.members.find((m) => m.id === p.by)?.accent || 'var(--accent)';
+  return `<div class="vote" style="--c:${isHex(color) ? color : 'var(--accent)'}">
+    <div class="row between"><b>${esc(p.name)}</b><span class="muted small">${esc(p.catName)}</span></div>
+    <div class="muted small">${esc(memberName(p.by))} proposes <b class="accent">+${p.xp} XP</b> · ${p.kind === 'once' ? 'one-off' : 'reusable quest'}${p.daily ? ' · daily' : ''}</div>
+    <div class="muted small">${tally(d)}</div>
+    <form class="row gap mt" data-submit="vote" data-id="${esc(p.id)}">
+      <label class="xpin">your XP<input name="xp" type="number" min="1" max="100" value="${p.xp}" aria-label="XP you think it's worth"></label>
+      <span class="grow"></span>
+      <button type="button" class="btn danger sm" data-act="vote-no" data-id="${esc(p.id)}">Reject</button>
+      <button class="btn primary sm">Approve</button>
+    </form></div>`;
+}
+
+function propRow(p, d) {
+  const me = myUid();
+  const st = d.status === 'approved' ? `<span class="pill ok">✓ +${d.xp}</span>` : d.status === 'rejected' ? '<span class="pill no">rejected</span>' : '<span class="pill wait">voting</span>';
+  const mine = p.votes?.[me];
+  return `<li class="prow"><div class="grow"><div><b>${esc(p.name)}</b> ${st}</div>
+    <div class="muted small">${esc(memberName(p.by))} · ${esc(p.catName)} · proposed +${p.xp}${d.status === 'pending' ? ` · ${tally(d)}` : ''}${mine ? ` · you voted ${mine.ok ? `yes (+${mine.xp})` : 'no'}` : ''}</div></div>
+    ${p.by === me && d.status === 'pending' ? `<button class="btn ghost sm" data-act="withdraw" data-id="${esc(p.id)}">Withdraw</button>` : ''}</li>`;
+}
+
+function viewGroup() {
+  const shareCard = `<section class="card"><h2>Image card</h2><p class="muted small">A picture of your wheel and levels for anywhere, e.g. WhatsApp status.</p>
+    <button class="btn ghost" data-act="share-image">Share image card</button></section>`;
+  if (!sync.configured()) {
+    return `<section class="card"><h2>Groups</h2><p class="muted">Groups aren't switched on for this copy of the app yet. Whoever hosts it needs to connect a free Firebase project (README → “Turn on groups”).</p></section>${shareCard}`;
+  }
+  if (!state.group) {
+    return `<section class="card">
+      <h2>Your group</h2>
+      <p class="muted">A group is your party. Members see each other's <b>wheels, levels, quest lists</b> and <b>quest logs from the last 30 days</b>. Private notes never leave your phone.</p>
+      <p class="muted small">The ${Object.keys(DEFAULT_XP).length} standard quests count straight away. Any new quest or XP change goes to the <b>council</b>: it earns XP once a majority of the group approves, at the XP the group agrees on.</p>
+      <form data-submit="create-group" class="mt"><label>Group name<input name="gname" maxlength="40" required placeholder="e.g. Night Owls" autocomplete="off"></label>
+        <button class="btn primary mt">Create group</button></form>
+    </section>
+    <section class="card">
+      <h2>Have an invite?</h2>
+      <form class="row gap" data-submit="join-group"><input name="invite" class="grow" placeholder="Paste invite link" aria-label="Invite link" autocomplete="off"><button class="btn primary">Join</button></form>
+      <p class="muted small mt">Opening an invite link in this app works too.</p>
+    </section>${shareCard}`;
+  }
+
+  const me = myUid();
+  const ids = memberIds();
+  const members = remote.members.map((m) => ({ m, p: memberAsCard(m) })).filter((x) => x.p).sort((a, b) => b.p.l - a.p.l || b.p.x - a.p.x);
+  const props = remote.proposals.map((p) => ({ p, d: decideProposal(p, ids) }));
+  const toVote = props.filter(({ p, d }) => needsMyVote(p, d));
+  const waiting = props.filter(({ p, d }) => d.status === 'pending' && !needsMyVote(p, d));
+  const decided = props.filter(({ d }) => d.status !== 'pending').slice(0, 8);
+  const outbox = Object.keys(state.outbox).length;
+  const status = { live: '● live', connecting: 'connecting…', offline: 'offline · will sync', off: 'offline' }[remote.status] || '';
+
+  return `<section class="card ghead">
+    <div class="row between"><div><div class="eyebrow">// GROUP</div><h2 class="gname">${esc(state.group.name)}</h2></div>
+      <span class="chip ${remote.status === 'live' ? '' : 'warn'}">${status}</span></div>
+    <p class="muted small">${members.length} member${members.length === 1 ? '' : 's'} · majority vote decides new quests</p>
     <div class="row gap wrap mt">
-      <button class="btn primary" data-act="share-link">Share link</button>
-      <button class="btn ghost" data-act="copy-link">Copy link</button>
+      <button class="btn primary" data-act="invite">Invite</button>
+      <button class="btn ghost" data-act="copy-invite">Copy link</button>
       <button class="btn ghost" data-act="share-image">Image card</button>
+      <button class="btn danger" data-act="leave-group">Leave</button>
     </div>
-    <p class="muted small mt">Links are snapshots. Share again after you level up so your party sees the new wheel.</p>
   </section>
   <section class="card">
-    <h2>Add a friend</h2>
-    <form class="row gap" data-submit="add-friend"><input name="code" placeholder="Paste their link" aria-label="Friend's share link" class="grow" autocomplete="off"><button class="btn primary">Add</button></form>
-    <p class="muted small mt">Opening a friend's link in this app adds them too.</p>
+    <div class="row between"><h2>Council</h2><span class="muted small">${toVote.length} need${toVote.length === 1 ? 's' : ''} your vote</span></div>
+    ${toVote.map(({ p, d }) => voteCard(p, d)).join('') || '<p class="muted">Nothing to vote on right now.</p>'}
+    ${outbox ? `<p class="muted small">${outbox} of your proposal${outbox === 1 ? '' : 's'} will be sent when you're back online.</p>` : ''}
+    ${waiting.length ? `<h3>Voting</h3><ul class="plist">${waiting.map(({ p, d }) => propRow(p, d)).join('')}</ul>` : ''}
+    ${decided.length ? `<h3>Decided</h3><ul class="plist">${decided.map(({ p, d }) => propRow(p, d)).join('')}</ul>` : ''}
   </section>
   <section class="card">
-    <div class="row between"><h2>Party</h2><span class="muted small">${party.length} member${party.length === 1 ? '' : 's'}</span></div>
-    ${party.length ? `<div class="party">${party.map((f) => `<button class="pmember" data-act="open-friend" data-id="${esc(f.id)}">${friendCard(f.p, { compact: true })}</button>`).join('')}</div>`
-      : '<p class="muted">No one here yet. Send your link to a friend and ask for theirs.</p>'}
+    <h2>Members</h2>
+    <div class="party">${members.map(({ m, p }) => `<button class="pmember" data-act="open-member" data-id="${esc(m.id)}">${friendCard(p, { compact: true, note: m.id === me ? 'you' : `active ${agoMs(m.updatedAt || 0)}` })}</button>`).join('')
+      || '<p class="muted">Loading members…</p>'}</div>
+  </section>
+  <section class="card">
+    <h2>Activity</h2>
+    ${remote.logs.length ? `<ul class="logs">${remote.logs.slice(0, 30).map((l) => {
+      const m = remote.members.find((x) => x.id === l.uid);
+      return `<li class="logrow"><span class="dot sm" style="--c:${isHex(m?.accent) ? m.accent : 'var(--accent)'}">${esc((m?.name || '?')[0].toUpperCase())}</span>
+        <div class="grow"><div><b>${esc(m?.name || 'Former member')}</b> · ${esc(l.name)}</div><div class="muted small">${esc(l.catName)} · ${agoMs(l.t)}</div></div>${remoteXP(l)}</li>`;
+    }).join('')}</ul>` : '<p class="muted">No activity in the last 30 days.</p>'}
   </section>`;
 }
 
-function openFriend(id) {
-  const f = state.party.find((x) => x.id === id);
-  if (!f) return;
-  const S = sheet(), p = f.p;
+function openMember(id) {
+  const m = remote.members.find((x) => x.id === id);
+  const p = m && memberAsCard(m);
+  if (!p) { closeModal(); return; }
+  const S = sheet();
+  const isMe = id === myUid();
   const mine = new Map(S.cats.map((c) => [c.name.toLowerCase(), c]));
-  const shared = p.c.filter((c) => mine.has(c[0].toLowerCase())).length;
-  const max = niceMax(Math.max(...p.c.map((c) => c[3]), ...S.cats.map((c) => c.value)));
+  const shared = isMe ? 0 : p.c.filter((c) => mine.has(c[0].toLowerCase())).length;
+  const max = niceMax(Math.max(...p.c.map((c) => c[3]), ...(shared ? S.cats.map((c) => c.value) : [0])));
   const series = [{ values: p.c.map((c) => c[3] / max), stroke: friendStroke(p), fill: friendFill(p), dots: true }];
   if (shared >= 3) series.push({ values: p.c.map((c) => (mine.get(c[0].toLowerCase())?.value || 0) / max), stroke: 'var(--accent-hi)', dashed: true, width: 1.8 });
-  openModal(`<div class="mhead"><div><h2>${esc(p.n)}</h2><div class="accent small">${esc(p.r)} · ${esc(p.k)} · LV ${p.l}</div></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+  const quests = Array.isArray(m.quests) ? m.quests : [];
+  const byCat = new Map();
+  for (const q of quests) { if (!byCat.has(q.c)) byCat.set(q.c, []); byCat.get(q.c).push(q); }
+  const logs = remote.logs.filter((l) => l.uid === id).slice(0, 40);
+  let lastDate = '', book = '';
+  for (const l of logs) {
+    if (l.date !== lastDate) { book += `${lastDate ? '</ul>' : ''}<div class="daylbl">${fmtDay(l.date)}</div><ul class="logs">`; lastDate = l.date; }
+    book += `<li class="logrow"><div class="grow"><div>${esc(l.name)}</div><div class="muted small">${esc(l.catName)}</div></div>${remoteXP(l)}</li>`;
+  }
+  if (logs.length) book += '</ul>';
+  const pending = m.sheet?.p ? ` · +${clampInt(m.sheet.p, 0, 1e6, 0)} XP pending` : '';
+
+  openModal(`<div class="mhead"><div><h2>${esc(p.n)}${isMe ? ' <span class="muted small">(you)</span>' : ''}</h2>
+      <div class="accent small">${esc(p.r)} · ${esc(p.k)} · LV ${p.l}</div></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
     <div class="wheel">${wheelSVG({ axes: p.c.map(([n, color, , v]) => ({ label: n, sub: `Lv ${Math.floor(v)}`, color })), series })}</div>
     ${shared >= 3 ? `<div class="legend muted small"><span><i class="ln" style="border-color:${friendStroke(p)}"></i>${esc(p.n)}</span><span><i class="ln dash" style="border-color:var(--accent-hi)"></i>you</span></div>` : ''}
-    <table class="cmp"><thead><tr><th>Area</th><th>${esc(p.n)}</th><th>You</th></tr></thead><tbody>
-    ${p.c.map(([n, color, , v]) => { const m = mine.get(n.toLowerCase()); return `<tr><td><span class="dot sm" style="--c:${color}"></span>${esc(n)}</td><td>Lv ${Math.floor(v)}</td><td>${m ? `Lv ${m.level}` : '—'}</td></tr>`; }).join('')}
-    </tbody></table>
+    <p class="muted small">${p.x} XP${pending}${p.s ? ` · ▲ ${p.s}-day streak` : ''}</p>
     ${p.m ? `<div class="motto">“${esc(p.m)}”</div>` : ''}
-    <p class="muted small">${p.x} XP · ${p.s ? `▲ ${p.s}-day streak · ` : ''}card from ${ago(p.t)}</p>
-    <div class="row gap end"><button class="btn danger" data-act="remove-friend" data-id="${esc(id)}">Remove</button><button class="btn ghost" data-act="close">Close</button></div>`);
+    <h3>Quests</h3>
+    ${[...byCat].map(([cat, qs]) => `<div class="mq"><div class="muted small">${esc(cat)}</div><div class="qgrid">${qs.map((q) =>
+      `<span class="qtag ${q.st === 'rejected' ? 'rejected' : ''}">${esc(q.n)} <b>+${clampInt(q.x, 0, 100, 0)}</b>${q.d ? ' <small class="muted">daily</small>' : ''} ${pill(q.st)}</span>`).join('')}</div></div>`).join('') || '<p class="muted">No quests shared yet.</p>'}
+    <h3>Last 30 days</h3>
+    ${book || '<p class="muted">Nothing logged in the last 30 days.</p>'}
+    <div class="row gap end mt"><button class="btn ghost" data-act="close">Close</button></div>`, { refresh: () => openMember(id) });
 }
 
-function addFriend(p) {
-  if (p.id === state.profile.id) { toast("That's your own card"); return false; }
-  const ex = state.party.find((f) => f.id === p.id);
-  if (ex) {
-    if (p.t < ex.p.t) { toast(`You already have a newer card from ${p.n}`); return false; }
-    ex.p = p; ex.updated = Date.now();
-    commit(); toast(`${p.n}'s card updated`);
-  } else {
-    state.party.push({ id: p.id, p, added: Date.now() });
-    commit(); toast(`${p.n} joined your party`);
-  }
-  return true;
-}
-
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); toast('Link copied'); }
-  catch { prompt('Copy your link:', text); }
+async function copyText(text, msg = 'Link copied') {
+  try { await navigator.clipboard.writeText(text); toast(msg); }
+  catch { prompt('Copy this link:', text); }
 }
 
 // ----- me / settings -----
@@ -321,22 +955,23 @@ function viewMe() {
       <div class="grow">
         <label class="btn ghost sm">Change portrait<input type="file" accept="image/*" data-chg="avatar" hidden></label>
         ${P.avatar ? '<button class="btn ghost sm" data-act="rm-avatar">Remove</button>' : ''}
-        <p class="muted small">Your portrait stays on this device. It's not in your share card.</p>
+        <p class="muted small">Your group never sees your portrait.</p>
       </div>
     </div>
     <label>Name<input data-chg="name" maxlength="40" value="${esc(P.name)}"></label>
-    <label>Motto <small class="muted">(shown on your card)</small><input data-chg="motto" maxlength="80" value="${esc(P.motto)}" placeholder="e.g. Fear is your ego"></label>
+    <label>Motto <small class="muted">(your group sees it)</small><input data-chg="motto" maxlength="80" value="${esc(P.motto)}" placeholder="e.g. Fear is your ego"></label>
     <label>Theme<select data-chg="theme">${['dark', 'light', 'auto'].map((t) => `<option ${state.settings.theme === t ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
-    <label>Accent colour <small class="muted">(also colours your wheel on friends' screens)</small></label>
+    <label>Accent colour <small class="muted">(also colours your wheel on your group's screens)</small></label>
     <div class="swatches" role="radiogroup" aria-label="Accent colour">
       ${ACCENT_PRESETS.map(([n, c]) => `<button class="swatch ${state.settings.accent === c ? 'on' : ''}" data-act="accent" data-c="${c}" style="--sw:${c}" role="radio" aria-checked="${state.settings.accent === c}" title="${n}" aria-label="${n}"></button>`).join('')}
       <label class="swatch custom ${ACCENT_PRESETS.some(([, c]) => c === state.settings.accent) ? '' : 'on'}" style="--sw:${esc(state.settings.accent)}" title="Custom colour">
         <span aria-hidden="true">+</span><input type="color" data-chg="accent" value="${esc(state.settings.accent)}" aria-label="Custom accent colour"></label>
     </div>
   </section>
+  ${accountCard()}
   <section class="card">
     <div class="row between"><h2>Categories</h2><button class="btn ghost sm" data-act="edit-cat" ${state.categories.length >= 12 ? 'disabled' : ''}>+ New</button></div>
-    <p class="muted small">Each category is one spoke of your wheel with its own quests and level. You need 3–12.</p>
+    <p class="muted small">Each category is one spoke of your wheel with its own quests and level. You need 3–12. New quests and XP changes go to your group for approval.</p>
     <ul class="catlist">${state.categories.map((c, i) => `<li>${dot(c, 'sm')}<div class="grow"><b>${esc(c.name)}</b><div class="muted small">${esc(c.archetype || '—')} · ${state.actions.filter((a) => a.catId === c.id).length} quests</div></div>
       <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
       <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="1" ${i === state.categories.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
@@ -344,7 +979,7 @@ function viewMe() {
   </section>
   <section class="card">
     <h2>Data</h2>
-    <p class="muted small">Everything is stored only in this browser (${state.logs.length} entries). Export a backup now and then. It's also how you move to a new phone.</p>
+    <p class="muted small">Your full history (${state.logs.length} entries) lives in this browser${state.account ? ' and in your account' : ''}.${state.group ? ' Your group gets your quests and the last 30 days of entries, never your notes.' : ''} ${state.account ? 'A backup file is still a handy offline copy.' : 'Export a backup now and then, or create an account to sync your devices.'}</p>
     <div class="row gap wrap">
       <button class="btn primary" data-act="export">Export backup</button>
       <label class="btn ghost">Import backup<input type="file" accept="application/json,.json" data-chg="import" hidden></label>
@@ -356,6 +991,7 @@ function viewMe() {
   <section class="card">
     <h2>How XP works</h2>
     <p class="muted small">Every quest you log earns XP for its area and for your overall level. Your overall level needs 100 XP, then 25 more each level. Each area levels separately: 20 XP, then 10 more each level. Your streak counts the days you hit at least 3 daily habits. Your <b>class</b> is the archetype of your strongest area. Two close leaders make a hybrid, and a balanced wheel makes a Polymath.</p>
+    <p class="muted small"><b>Group agreement:</b> the standard quests count straight away. A new quest or an XP change earns XP once a majority of your group (you included) approves it. The agreed XP is the median of your XP and every approver's suggestion. Entries for a rejected quest are void.</p>
     <p class="muted small">Ranks: ${['Novice 1', 'Initiate 3', 'Apprentice 5', 'Journeyman 8', 'Adept 12', 'Expert 17', 'Veteran 23', 'Master 30', 'Grandmaster 40', 'Legend 50'].join(' · ')}</p>
     <p class="faint small">Character Wheel v${VERSION}</p>
   </section>`;
@@ -379,18 +1015,19 @@ function editCategory(id) {
         <label class="w-sm">Colour<input type="color" name="color" value="${esc(cat.color)}"></label>
       </div>
       <h3>Quests</h3>
-      <p class="muted small">XP per completion (1–100). <b>Daily</b> quests show in Today and count toward your streak.</p>
+      <p class="muted small">XP per completion (1–100). <b>Daily</b> quests show in Today and count toward your streak. New quests and XP changes go to your group for approval.</p>
       <div class="acts">${acts.map((a, i) => `<div class="act-row" data-i="${i}">
         <input name="an" maxlength="40" value="${esc(a.name)}" placeholder="Quest name" aria-label="Quest name">
         <input name="ax" type="number" min="1" max="100" value="${a.xp}" aria-label="XP">
         <label class="chk small"><input type="checkbox" name="ad" ${a.daily ? 'checked' : ''}>daily</label>
-        <button type="button" class="icon-btn" data-rm="${i}" aria-label="Remove quest">✕</button></div>`).join('')}</div>
+        <button type="button" class="icon-btn" data-rm="${i}" aria-label="Remove quest">✕</button>
+        ${a.id && state.actions.some((x) => x.id === a.id) ? `<div class="act-st">${pill(questStatus(a, state).status)}</div>` : ''}</div>`).join('')}</div>
       <button type="button" class="btn ghost sm" id="addact">+ Add quest</button>
       <div class="row gap end mt">${isNew ? '' : '<button type="button" class="btn danger" id="delcat">Delete</button><span class="grow"></span>'}
         <button type="button" class="btn ghost" data-act="close">Cancel</button><button class="btn primary">Save</button></div>
     </form>`);
     const f = $('#catform');
-    const sync = () => {
+    const read = () => {
       cat.name = f.elements.namedItem('cname').value.trim();
       cat.archetype = f.elements.namedItem('arch').value.trim();
       cat.icon = Array.from(f.elements.namedItem('icon').value.trim()).slice(0, 2).join('');
@@ -402,28 +1039,42 @@ function editCategory(id) {
         daily: row.querySelector('[name=ad]').checked,
       }));
     };
-    $('#addact').onclick = () => { sync(); acts.push({ id: uid(), catId: cat.id, name: '', xp: 3, daily: false }); draw(); f.ownerDocument.querySelector('.act-row:last-child [name=an]')?.focus(); };
-    f.querySelectorAll('[data-rm]').forEach((b) => { b.onclick = () => { sync(); acts.splice(+b.dataset.rm, 1); draw(); }; });
+    $('#addact').onclick = () => { read(); acts.push({ id: uid(), catId: cat.id, name: '', xp: 3, daily: false }); draw(); document.querySelector('.act-row:last-child [name=an]')?.focus(); };
+    f.querySelectorAll('[data-rm]').forEach((b) => { b.onclick = () => { read(); acts.splice(+b.dataset.rm, 1); draw(); }; });
     $('#delcat')?.addEventListener('click', () => {
       if (state.categories.length <= 3) { toast('Keep at least 3 categories for the wheel'); return; }
       const n = state.logs.filter((l) => l.catId === id).length;
       if (!confirm(`Delete “${orig.name}”, its quests and ${n} logged entr${n === 1 ? 'y' : 'ies'}? This can't be undone.`)) return;
+      const gone = state.logs.filter((l) => l.catId === id).map((l) => l.id);
       state.categories = state.categories.filter((c) => c.id !== id);
       state.actions = state.actions.filter((a) => a.catId !== id);
       state.logs = state.logs.filter((l) => l.catId !== id);
+      if (state.group) for (const lid of gone) sync.removeLog(state.group.id, lid);
       closeModal(); commit(); toast('Category deleted');
     });
     f.onsubmit = (e) => {
-      e.preventDefault(); sync();
+      e.preventDefault(); read();
       if (!cat.name) { toast('Give the category a name'); return; }
       if (state.categories.some((c) => c.id !== cat.id && c.name.toLowerCase() === cat.name.toLowerCase())) { toast('You already have a category with that name'); return; }
-      const clean = acts.filter((a) => a.name).map((a) => ({ ...a, catId: cat.id }));
+      const old = new Map(state.actions.filter((a) => a.catId === cat.id).map((a) => [a.id, a]));
+      let proposed = 0;
+      const clean = acts.filter((a) => a.name).map((a) => {
+        const o = old.get(a.id);
+        const next = { ...a, catId: cat.id };
+        if (o && o.xp === a.xp) return next;                                  // unchanged XP: keeps its status
+        if (!o && DEFAULT_XP[a.id] === a.xp) return next;                      // a standard quest
+        if (o && !o.proposalId && DEFAULT_XP[a.id] === a.xp) return next;     // back to its standard XP
+        if (o) next.id = uid();                                               // new XP = new quest; old entries keep their value
+        next.proposalId = queueProposal({ kind: 'quest', catId: cat.id, name: a.name, xp: a.xp, daily: a.daily });
+        proposed++;
+        return next;
+      });
       if (isNew) state.categories.push(cat);
       else state.categories = state.categories.map((c) => (c.id === cat.id ? cat : c));
       state.actions = state.actions.filter((a) => a.catId !== cat.id).concat(clean);
-      // keep past log names in sync with renamed quests
       for (const l of state.logs) { const a = clean.find((x) => x.id === l.actionId); if (a) l.name = a.name; }
-      closeModal(); commit(); toast(isNew ? `${cat.name} added to your wheel` : 'Saved');
+      closeModal(); commit(); flushOutbox();
+      toast(proposed ? `Saved · ${proposed} quest${proposed === 1 ? '' : 's'} sent to ${state.group ? 'your group' : 'your next group'} for approval` : isNew ? `${cat.name} added to your wheel` : 'Saved');
     };
   };
   draw();
@@ -447,24 +1098,32 @@ function openCategory(id) {
 function customQuest(catId) {
   openModal(`<form id="cq" class="form">
     <div class="mhead"><h2>Custom quest</h2><button type="button" class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+    <p class="muted small">Your group votes on custom quests. They earn XP once a majority approves, at the XP the group agrees on.</p>
     <label>Area<select name="cat">${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === catId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
     <label>What did you do?<input name="qname" required maxlength="40" placeholder="e.g. Fixed my bike"></label>
     <div class="row gap"><label class="w-sm">XP<input name="xp" type="number" min="1" max="100" value="3"></label>
-      <label class="grow">Note <small class="muted">(private)</small><input name="note" maxlength="280"></label></div>
+      <label class="grow">Note <small class="muted">(private, never shared)</small><input name="note" maxlength="280"></label></div>
     <label class="chk"><input type="checkbox" name="keep"> save as a reusable quest</label>
-    <div class="row gap end mt"><button type="button" class="btn ghost" data-act="close">Cancel</button><button class="btn primary">Log it</button></div>
+    <div class="row gap end mt"><button type="button" class="btn ghost" data-act="close">Cancel</button><button class="btn primary">Log &amp; propose</button></div>
   </form>`);
   const f = $('#cq');
   f.elements.namedItem('qname').focus();
   f.onsubmit = (e) => {
     e.preventDefault();
     const E = (n) => f.elements.namedItem(n);
-    const name = E('qname').value.trim(), cat = E('cat').value, xp = clampInt(E('xp').value, 1, 100, 1);
+    const name = E('qname').value.trim(), catId2 = E('cat').value, xp = clampInt(E('xp').value, 1, 100, 1);
     if (!name) return;
-    let actionId = 'custom';
-    if (E('keep').checked) { actionId = uid(); state.actions.push({ id: actionId, catId: cat, name, xp, daily: false }); }
+    const note = E('note').value.trim();
     closeModal();
-    addLog({ actionId, catId: cat, name, xp, note: E('note').value.trim() });
+    if (E('keep').checked) {
+      const actionId = uid();
+      const proposalId = queueProposal({ kind: 'quest', catId: catId2, name, xp, daily: false });
+      state.actions.push({ id: actionId, catId: catId2, name, xp, daily: false, proposalId });
+      addLog({ actionId, catId: catId2, name, xp, note });
+    } else {
+      const proposalId = queueProposal({ kind: 'once', catId: catId2, name, xp, daily: false });
+      addLog({ actionId: 'custom', catId: catId2, name, xp, note, proposalId });
+    }
   };
 }
 
@@ -498,7 +1157,8 @@ function onboarding() {
     <div class="eyebrow">// NEW CHARACTER</div>
     <h2>Turn your life into a character sheet</h2>
     <p class="muted">Log quests, earn XP and level up the 8 areas of your wheel: Faith, Studies, Building, Relationships, Health, Money, Creativity and Rest. You can rename or replace any of them later.</p>
-    <p class="muted small">🔒 What you log stays on this device. Friends you share with only see your wheel and levels.</p>
+    <p class="muted small">👥 Join a group to see each other's wheels and quests and vote on custom quests. 🔒 Private notes are never shared with your group.</p>
+    ${sync.configured() ? '<button type="button" class="btn ghost wide" data-act="account" data-mode="signin">I already have an account</button>' : ''}
     <label>Character name<input name="pname" required maxlength="40" autocomplete="nickname"></label>
     <button class="btn primary wide">Begin</button>
   </form>`);
@@ -508,24 +1168,23 @@ function onboarding() {
     const n = f.elements.namedItem('pname').value.trim();
     if (!n) return;
     state.profile.name = n; state.profile.onboarded = true;
-    closeModal(); commit(); toast(`Welcome, ${n}. Tap a daily habit to earn your first XP.`);
+    closeModal(); commit();
+    if (pendingInvite) { const inv = pendingInvite; pendingInvite = null; setTimeout(() => openInvite(inv), 80); return; }
+    toast(`Welcome, ${n}. Tap a daily habit to earn your first XP.`);
     tab = 'quests'; render();
   };
 }
 
-// ---------- incoming share links ----------
+// ---------- incoming links ----------
 function handleHash() {
-  const code = extractCode(location.hash);
-  if (!code) return;
+  const h = location.hash;
+  if (!h || h.length < 3) return;
+  const inv = parseInvite(h);
+  const legacy = !inv && extractCode(h);
+  if (!inv && !legacy) return;
   history.replaceState(null, '', location.pathname + location.search);
-  const p = decodeShare(code);
-  if (!p) { toast('That character link looks broken'); return; }
-  if (p.id === state.profile.id) { toast("That's your own card"); return; }
-  const known = state.party.some((f) => f.id === p.id);
-  openModal(`<div class="mhead"><div><div class="eyebrow">// ${known ? 'UPDATED CARD' : 'A FRIEND SHARED THEIR CHARACTER'}</div></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
-    ${friendCard(p)}
-    <div class="row gap end mt"><button class="btn ghost" data-act="close">Not now</button><button class="btn primary" id="join">${known ? 'Update card' : 'Add to party'}</button></div>`);
-  $('#join').onclick = () => { closeModal(); addFriend(p); tab = 'party'; render(); };
+  if (inv) openInvite(inv);
+  else toast('Character cards were replaced by groups. Ask your friend for their group invite link.');
 }
 
 // ---------- image helpers ----------
@@ -544,6 +1203,13 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
+function castVote(pid, ok, xp) {
+  if (!state.group) return;
+  sync.vote(state.group.id, pid, ok, clampInt(xp, 1, 100, 1))
+    .catch((e) => toast(e.code === 'permission-denied' ? "You can't vote on that one" : groupError(e)));
+  toast(ok ? `Approved at +${clampInt(xp, 1, 100, 1)} XP` : 'Rejected');
+}
+
 // ---------- events ----------
 const ACTS = {
   tab: (el) => { tab = el.dataset.tab; logLimit = 40; render(); scrollTo(0, 0); },
@@ -558,7 +1224,7 @@ const ACTS = {
   'note-log': (el) => {
     const l = state.logs.find((x) => x.id === el.dataset.id);
     if (!l) return;
-    const n = prompt('Private note for this entry:', l.note || '');
+    const n = prompt('Private note (never shared with your group):', l.note || '');
     if (n !== null) { l.note = n.slice(0, 280); commit(); }
   },
   more: () => { logLimit += 60; render(); },
@@ -572,26 +1238,33 @@ const ACTS = {
     commit();
   },
   review: weeklyReview,
-  'share-link': async () => {
-    const S = sheet(), url = shareURL(myPayload(S));
+  invite: async () => {
+    const url = inviteURL();
     if (navigator.share) {
-      try { await navigator.share({ title: `${state.profile.name}'s character`, text: `${state.profile.name}: LV ${S.overall.level} ${S.rank}. Here's my character wheel:`, url }); } catch { /* cancelled */ }
-    } else copyText(url);
+      try { await navigator.share({ title: `Join ${state.group.name}`, text: `Join my group “${state.group.name}” on Character Wheel:`, url }); } catch { /* cancelled */ }
+    } else copyText(url, 'Invite link copied');
   },
-  'copy-link': () => copyText(shareURL()),
+  'copy-invite': () => copyText(inviteURL(), 'Invite link copied'),
+  'leave-group': leaveGroup,
+  'open-member': (el) => openMember(el.dataset.id),
+  'vote-no': (el) => castVote(el.dataset.id, false, remote.proposals.find((p) => p.id === el.dataset.id)?.xp || 1),
+  withdraw: async (el) => {
+    const p = remote.proposals.find((x) => x.id === el.dataset.id);
+    if (!p || !confirm(`Withdraw “${p.name}”? Entries for it won't earn XP.`)) return;
+    try {
+      await sync.withdraw(state.group.id, p.id);
+      state.decisions[p.id] = { status: 'rejected', xp: 0 };
+      commit(); toast('Proposal withdrawn');
+    } catch (e) { toast(groupError(e)); }
+  },
   'share-image': async () => {
     const p = myPayload();
     const blob = await cardPNG(p);
     const file = new File([blob], `${p.n.replace(/\W+/g, '-').toLowerCase() || 'character'}-wheel.png`, { type: 'image/png' });
     if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'My character wheel', text: shareURL(p) }); return; } catch { /* cancelled */ }
+      try { await navigator.share({ files: [file], title: 'My character wheel' }); return; } catch { /* cancelled */ }
     }
     download(blob, file.name);
-  },
-  'open-friend': (el) => openFriend(el.dataset.id),
-  'remove-friend': (el) => {
-    const f = state.party.find((x) => x.id === el.dataset.id);
-    if (f && confirm(`Remove ${f.p.n} from your party?`)) { state.party = state.party.filter((x) => x !== f); closeModal(); commit(); }
   },
   accent: (el) => setAccent(el.dataset.c),
   'rm-avatar': () => { state.profile.avatar = null; commit(); },
@@ -599,11 +1272,20 @@ const ACTS = {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
     download(blob, `character-wheel-backup-${dateKey()}.json`);
   },
-  reset: () => {
-    if (!confirm('Erase your character, every entry and your party from this device?')) return;
+  reset: async () => {
+    if (state.account) {
+      if (!confirm('This signs you out and erases this device. Your account keeps your data.')) return;
+      await signOutAccount(false);
+      return;
+    }
+    if (!confirm('Erase your character and every entry from this device?')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
+    if (state.group) { await sync.leaveGroup(state.group.id).catch(() => {}); stopGroup(); }
     state = normalize({}); tab = 'sheet'; commit(); onboarding();
   },
+  account: (el) => openAccount(el.dataset.mode),
+  'pw-reset': forgotPassword,
+  'sign-out': () => signOutAccount(),
   install: async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; render(); },
 };
 
@@ -615,12 +1297,11 @@ document.addEventListener('click', (e) => {
 document.addEventListener('change', async (e) => {
   const el = e.target, k = el.dataset.chg;
   if (!k) return;
-  if (k === 'name') { state.profile.name = el.value.trim().slice(0, 40); persist(state); }
-  else if (k === 'motto') { state.profile.motto = el.value.trim().slice(0, 80); persist(state); }
+  if (k === 'name') { state.profile.name = el.value.trim().slice(0, 40); save(); schedulePublish(); }
+  else if (k === 'motto') { state.profile.motto = el.value.trim().slice(0, 80); save(); schedulePublish(); }
   else if (k === 'theme') { state.settings.theme = el.value; commit(); }
   else if (k === 'ratings') { showRatings = el.checked; render(); }
   else if (k === 'accent') { setAccent(el.value); }
-  else if (k === 'share-ratings') { state.settings.shareRatings = el.checked; commit(); }
   else if (k === 'logfilter') { logFilter = el.value; logLimit = 40; render(); }
   else if (k === 'avatar' && el.files[0]) {
     try { state.profile.avatar = await toAvatar(el.files[0]); commit(); } catch { toast("Couldn't read that image"); }
@@ -629,20 +1310,32 @@ document.addEventListener('change', async (e) => {
       const data = JSON.parse(await el.files[0].text());
       if (!Array.isArray(data.categories) || !Array.isArray(data.logs)) throw new Error('shape');
       if (!confirm(`Replace everything here with this backup (${data.logs.length} entries)?`)) return;
-      state = normalize(data); commit(); toast('Backup restored');
+      stopGroup();
+      state = normalize({ ...data, account: state.account }); commit(); toast('Backup restored');
+      if (state.group) startGroup();
+if (state.account) startAccount();
+window.addEventListener('online', () => scheduleAccountPush(0));
     } catch { toast("That file isn't a Character Wheel backup"); }
     el.value = '';
   }
 });
 
 document.addEventListener('submit', (e) => {
-  if (e.target.dataset.submit !== 'add-friend') return;
+  const f = e.target, kind = f.dataset.submit;
+  if (!kind) return;
   e.preventDefault();
-  const input = e.target.elements.namedItem('code');
-  const code = extractCode(input.value);
-  const p = code && decodeShare(code);
-  if (!p) { toast("That doesn't look like a character link"); return; }
-  if (addFriend(p)) input.value = '';
+  if (kind === 'create-group') {
+    const name = f.elements.namedItem('gname').value.trim();
+    if (!name) return;
+    f.querySelector('button').disabled = true;
+    createGroup(name).finally(() => { if (f.isConnected) f.querySelector('button').disabled = false; });
+  } else if (kind === 'join-group') {
+    const inv = parseInvite(f.elements.namedItem('invite').value);
+    if (!inv) { toast("That doesn't look like a group invite link"); return; }
+    openInvite(inv);
+  } else if (kind === 'vote') {
+    castVote(f.dataset.id, true, f.elements.namedItem('xp').value);
+  }
 });
 
 // live preview while dragging the custom colour picker (saved on 'change')
@@ -657,6 +1350,7 @@ function setAccent(c) {
 window.addEventListener('hashchange', handleHash);
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (tab === 'me') render(); });
 window.addEventListener('storage', (e) => { if (e.key && e.key.startsWith('character-wheel')) { state = load(); render(); } });
+window.addEventListener('online', () => { flushOutbox(); schedulePublish(0); });
 
 // ---------- service worker ----------
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
@@ -671,11 +1365,15 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     });
   }).catch(() => { /* offline support unavailable */ });
   // Reload only for an update the user accepted. The first install also fires
-  // controllerchange (clients.claim), and reloading then would drop an incoming share link.
+  // controllerchange (clients.claim), and reloading then would drop an incoming invite link.
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (updateAccepted) { updateAccepted = false; location.reload(); } });
 }
 
 // ---------- boot ----------
+if (proposeUnverified()) save();
 render();
 handleHash();
 onboarding();
+if (state.group) startGroup();
+if (state.account) startAccount();
+window.addEventListener('online', () => scheduleAccountPush(0));
