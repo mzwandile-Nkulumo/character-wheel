@@ -1,5 +1,6 @@
-// Offline-first service worker. Bump CACHE when you deploy changes so clients update.
-const CACHE = 'character-wheel-v2.1.1';
+// Service worker: network-first for the app (always the newest code online), cache when offline.
+// Bump CACHE when you deploy so the old cache gets cleared.
+const CACHE = 'character-wheel-v2.2.0';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/engine.js', './js/store.js', './js/wheel.js', './js/card.js', './js/defaults.js',
@@ -8,7 +9,8 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
+  // Take over at once: a waiting worker would keep serving the previous version's files.
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -36,8 +38,9 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(fetch(req).catch(() => caches.match('./index.html')));
     return;
   }
-  e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => {
+  // App files: network first so page and code are always the same version; cache only offline.
+  e.respondWith(fetch(req, { cache: 'no-cache' }).then((res) => {
     if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
     return res;
-  })));
+  }).catch(() => caches.match(req, { ignoreSearch: true })));
 });

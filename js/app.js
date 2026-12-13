@@ -11,7 +11,7 @@ import { cardPNG } from './card.js';
 import * as sync from './sync.js';
 import { metaOf, hash, mergeStates } from './merge.js';
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -637,12 +637,14 @@ function render() {
   applyTheme();
   const S = sheet();
   $('#top-meta').innerHTML = state.profile.onboarded
-    ? `<span class="chip">LV ${S.overall.level}</span>${S.streak ? `<span class="chip warn">▲ ${S.streak}</span>` : ''}` : '';
+    ? `<span class="chip">LV ${S.overall.level}</span>${S.streak ? `<span class="chip warn">▲ ${S.streak}</span>` : ''}${sync.configured() && (!state.account || acct.stale) ? '<button class="chip signin" data-act="account" data-mode="signin">Sign in</button>' : ''}` : '';
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
   const votes = state.group ? remote.proposals.filter((p) => needsMyVote(p)).length : 0;
   const badge = $('.tabs .tbadge');
   if (badge) { badge.textContent = votes || ''; badge.hidden = !votes; }
-  view.innerHTML = ({ sheet: viewSheet, quests: viewQuests, group: viewGroup, me: viewMe })[tab](S);
+  const views = { sheet: viewSheet, quests: viewQuests, group: viewGroup, me: viewMe };
+  if (!views[tab]) tab = 'sheet';
+  view.innerHTML = views[tab](S);
   if (dialog.open && modalRefresh) modalRefresh();
 }
 
@@ -1158,17 +1160,37 @@ function onboarding() {
     <h2>Turn your life into a character sheet</h2>
     <p class="muted">Log quests, earn XP and level up the 8 areas of your wheel: Faith, Studies, Building, Relationships, Health, Money, Creativity and Rest. You can rename or replace any of them later.</p>
     <p class="muted small">👥 Join a group to see each other's wheels and quests and vote on custom quests. 🔒 Private notes are never shared with your group.</p>
-    ${sync.configured() ? '<button type="button" class="btn ghost wide" data-act="account" data-mode="signin">I already have an account</button>' : ''}
     <label>Character name<input name="pname" required maxlength="40" autocomplete="nickname"></label>
+    ${sync.configured() ? `<fieldset class="choice"><legend class="small">Account <span class="muted">(recommended: your progress on all your devices)</span></legend>
+      <label>Email<input name="email" type="email" maxlength="120" autocomplete="email"></label>
+      <label>Password<input name="pw" type="password" autocomplete="new-password" placeholder="at least 6 characters"></label>
+      <p class="faint small">Leave these blank to play on this device only. You can add an account later in Me.</p></fieldset>` : ''}
+    <p class="err small" role="alert" hidden></p>
     <button class="btn primary wide">Begin</button>
+    ${sync.configured() ? '<button type="button" class="btn ghost wide" data-act="account" data-mode="signin">I already have an account: sign in</button>' : ''}
   </form>`);
   const f = $('#ob');
-  f.onsubmit = (e) => {
+  f.onsubmit = async (e) => {
     e.preventDefault();
     const n = f.elements.namedItem('pname').value.trim();
     if (!n) return;
-    state.profile.name = n; state.profile.onboarded = true;
-    closeModal(); commit();
+    const em = f.elements.namedItem('email')?.value.trim() || '', pw = f.elements.namedItem('pw')?.value || '';
+    const err = f.querySelector('.err'), btn = f.querySelector('.btn.primary');
+    const fail = (msg) => { err.textContent = msg; err.hidden = false; btn.disabled = false; btn.textContent = 'Begin'; };
+    if (em || pw) {
+      if (!em || pw.length < 6) return fail('For an account, enter an email and a password of at least 6 characters, or leave both blank.');
+      err.hidden = true; btn.disabled = true; btn.textContent = 'Creating your account…';
+      state.profile.name = n; state.profile.onboarded = true;
+      try { await createAccount(em, pw); } catch (x) {
+        state.profile.onboarded = false;
+        console.warn('[account]', x.code || x.message);
+        return fail(accountError(x));
+      }
+      commit();
+    } else {
+      state.profile.name = n; state.profile.onboarded = true;
+      closeModal(); commit();
+    }
     if (pendingInvite) { const inv = pendingInvite; pendingInvite = null; setTimeout(() => openInvite(inv), 80); return; }
     toast(`Welcome, ${n}. Tap a daily habit to earn your first XP.`);
     tab = 'quests'; render();
@@ -1366,7 +1388,12 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   }).catch(() => { /* offline support unavailable */ });
   // Reload only for an update the user accepted. The first install also fires
   // controllerchange (clients.claim), and reloading then would drop an incoming invite link.
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (updateAccepted) { updateAccepted = false; location.reload(); } });
+  // An updated worker took over: reload so this page runs the new code too. Skipped on the very
+  // first install (no previous controller) and while a form or invite is in progress.
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (updateAccepted || (hadController && !dialog.open && !pendingInvite)) { updateAccepted = false; location.reload(); }
+  });
 }
 
 // ---------- boot ----------
