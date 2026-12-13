@@ -12,7 +12,15 @@ function Invoke-Native([scriptblock]$Cmd, [string]$What) {
   & $Cmd
   if ($LASTEXITCODE -ne 0) { Write-Host "FAILED: $What (exit $LASTEXITCODE)" -ForegroundColor Red; exit 1 }
 }
-function fb { npx --yes firebase-tools@13 @args }
+# npx.cmd, not npx: the npx.ps1 shim re-parses the literal command line and drops @args.
+$env:npm_config_loglevel = "error"   # hide npm's "unsupported engine" noise
+function fb { npx.cmd --yes firebase-tools@13 @args }
+function Get-FbJson {
+  $raw = (fb @args 2>$null | Out-String)
+  try { $j = $raw | ConvertFrom-Json } catch { Write-Host "FAILED: firebase $args returned no JSON:" -ForegroundColor Red; Write-Host $raw; exit 1 }
+  if ($j.status -eq "error") { Write-Host "FAILED: firebase $args -> $($j.error)" -ForegroundColor Red; exit 1 }
+  return $j
+}
 
 Write-Host "[1/6] Firebase login (a browser window opens)..." -ForegroundColor Cyan
 Invoke-Native { fb login } "firebase login"
@@ -23,7 +31,7 @@ if (-not $ProjectId) {
 }
 
 Write-Host "[2/6] Project $ProjectId..." -ForegroundColor Cyan
-$projects = (fb projects:list --json | Out-String) | ConvertFrom-Json
+$projects = Get-FbJson projects:list --json
 if ($projects.result | Where-Object { $_.projectId -eq $ProjectId }) {
   Write-Host "  exists, reusing it"
 } else {
@@ -32,14 +40,14 @@ if ($projects.result | Where-Object { $_.projectId -eq $ProjectId }) {
 "{`"projects`":{`"default`":`"$ProjectId`"}}" | Out-File -Encoding ascii .firebaserc
 
 Write-Host "[3/6] Web app + config..." -ForegroundColor Cyan
-$apps = (fb apps:list WEB --project $ProjectId --json | Out-String) | ConvertFrom-Json
+$apps = Get-FbJson apps:list WEB --project $ProjectId --json
 $app = $apps.result | Select-Object -First 1
 if (-not $app) {
   Invoke-Native { fb apps:create WEB "Character Wheel" --project $ProjectId } "create web app"
-  $apps = (fb apps:list WEB --project $ProjectId --json | Out-String) | ConvertFrom-Json
+  $apps = Get-FbJson apps:list WEB --project $ProjectId --json
   $app = $apps.result | Select-Object -First 1
 }
-$cfg = ((fb apps:sdkconfig WEB $app.appId --project $ProjectId --json | Out-String) | ConvertFrom-Json).result.sdkConfig
+$cfg = (Get-FbJson apps:sdkconfig WEB $app.appId --project $ProjectId --json).result.sdkConfig
 if (-not $cfg.apiKey) { Write-Host "FAILED: could not read the web app config" -ForegroundColor Red; exit 1 }
 $js = @"
 // Firebase web config. These values are public by design (they identify the project, they are
