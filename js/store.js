@@ -44,7 +44,11 @@ export function normalize(raw = {}) {
   const st = r.settings || {};
   return {
     version: 1, profile, categories, actions, logs, reviews, party,
-    settings: { theme: ['auto', 'dark', 'light'].includes(st.theme) ? st.theme : 'dark', shareRatings: !!st.shareRatings },
+    settings: {
+      theme: ['auto', 'dark', 'light'].includes(st.theme) ? st.theme : 'dark',
+      accent: HEX.test(st.accent) ? st.accent.toLowerCase() : '#2f8f83',
+      shareRatings: !!st.shareRatings,
+    },
   };
 }
 

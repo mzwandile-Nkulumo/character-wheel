@@ -1,29 +1,47 @@
-/* Character Wheel: Life OS look. Monochrome base, midnight-teal accent, mono type. */
+/* Character Wheel: Life OS look. Monochrome base, user-chosen accent (default midnight teal), mono type.
+   --accent-base is set from Me → Accent colour; every accent shade is derived from it. */
+:root {
+  --accent-base: #2f8f83; --on-accent: #ffffff;
+}
 :root, :root[data-theme="dark"] {
   --bg: #0b0d0e; --surface: #111416; --surface-2: #171b1d; --border: #23292b; --grid: #2a3133;
   --text: #d8dddc; --muted: #7c8685; --faint: #4a5352;
-  --accent: #2f8f83; --accent-hi: #67c2b4; --accent-soft: #1d4c46; --accent-fill: rgba(47,143,131,.28);
+  --accent: var(--accent-base);
+  --accent-hi: color-mix(in srgb, var(--accent-base) 62%, #ffffff);
+  --accent-soft: color-mix(in srgb, var(--accent-base) 45%, var(--bg));
+  --accent-fill: color-mix(in srgb, var(--accent-base) 28%, transparent);
   --warn: #c9a14a; --danger: #c26a62;
-  --heat-0: #171b1d; --heat-1: #1d4c46; --heat-2: #24695f; --heat-3: #2f8f83; --heat-4: #67c2b4;
   color-scheme: dark;
 }
 :root[data-theme="light"] {
   --bg: #f3f4f2; --surface: #ffffff; --surface-2: #eceeeb; --border: #d9ddda; --grid: #d0d5d2;
   --text: #1b2120; --muted: #5d6766; --faint: #9aa3a1;
-  --accent: #1f6e64; --accent-hi: #1f6e64; --accent-soft: #cfe6e2; --accent-fill: rgba(31,110,100,.2);
+  --accent: color-mix(in srgb, var(--accent-base) 78%, #000000);
+  --accent-hi: color-mix(in srgb, var(--accent-base) 78%, #000000);
+  --accent-soft: color-mix(in srgb, var(--accent-base) 22%, #ffffff);
+  --accent-fill: color-mix(in srgb, var(--accent-base) 20%, transparent);
   --warn: #a47a1c; --danger: #b04a42;
-  --heat-0: #e5e8e6; --heat-1: #b9dcd6; --heat-2: #7fbfb4; --heat-3: #3c9488; --heat-4: #1f6e64;
   color-scheme: light;
 }
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] {
     --bg: #f3f4f2; --surface: #ffffff; --surface-2: #eceeeb; --border: #d9ddda; --grid: #d0d5d2;
     --text: #1b2120; --muted: #5d6766; --faint: #9aa3a1;
-    --accent: #1f6e64; --accent-hi: #1f6e64; --accent-soft: #cfe6e2; --accent-fill: rgba(31,110,100,.2);
+    --accent: color-mix(in srgb, var(--accent-base) 78%, #000000);
+    --accent-hi: color-mix(in srgb, var(--accent-base) 78%, #000000);
+    --accent-soft: color-mix(in srgb, var(--accent-base) 22%, #ffffff);
+    --accent-fill: color-mix(in srgb, var(--accent-base) 20%, transparent);
     --warn: #a47a1c; --danger: #b04a42;
-    --heat-0: #e5e8e6; --heat-1: #b9dcd6; --heat-2: #7fbfb4; --heat-3: #3c9488; --heat-4: #1f6e64;
     color-scheme: light;
   }
+}
+/* heatmap shades follow the accent in both themes */
+:root {
+  --heat-0: var(--surface-2);
+  --heat-1: color-mix(in srgb, var(--accent) 30%, var(--surface-2));
+  --heat-2: color-mix(in srgb, var(--accent) 55%, var(--surface-2));
+  --heat-3: color-mix(in srgb, var(--accent) 80%, var(--surface-2));
+  --heat-4: var(--accent-hi);
 }
 
 * { box-sizing: border-box; }
@@ -75,7 +93,7 @@ button, input, select { font: inherit; color: inherit; }
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer;
   border: 1px solid var(--border); background: var(--surface-2); padding: 9px 14px; border-radius: 8px; font-size: 13.5px;
 }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .btn.ghost { background: transparent; }
 .btn.danger { background: transparent; color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .btn.sm { padding: 5px 10px; font-size: 12.5px; }
@@ -226,3 +244,16 @@ dialog::backdrop { background: rgba(0, 0, 0, .65); backdrop-filter: blur(3px); }
 #toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* accent picker */
+.swatches { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.swatch {
+  all: unset; cursor: pointer; position: relative; width: 34px; height: 34px; border-radius: 50%;
+  background: var(--sw); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .12); display: grid; place-items: center;
+}
+.swatch.on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--sw); }
+.swatch:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+.swatch.custom { margin: 0; background: conic-gradient(from 0deg, #e74c3c, #f1c40f, #2ecc71, #3498db, #9b59b6, #e74c3c); color: #fff; font-weight: 700; }
+.swatch.custom.on { background: var(--sw); }
+.swatch.custom span { text-shadow: 0 1px 2px rgba(0, 0, 0, .6); pointer-events: none; }
+.swatch.custom input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; border: 0; padding: 0; margin: 0; }

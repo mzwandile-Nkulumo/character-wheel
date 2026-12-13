@@ -105,3 +105,20 @@ test('normalize repairs garbage and keeps valid data', () => {
   const round = normalize(JSON.parse(JSON.stringify(s)));
   assert.deepEqual(round, s);
 });
+
+test('accent colour: stored, shared, sanitized, readable', async () => {
+  const { mixHex, onAccent, DEFAULT_ACCENT } = await import('../js/engine.js');
+  const s = normalize({ settings: { accent: '#D9467A' } });
+  assert.equal(s.settings.accent, '#d9467a');
+  assert.equal(normalize({ settings: { accent: 'red' } }).settings.accent, DEFAULT_ACCENT);
+  const p = buildShare(s, computeSheet(s));
+  assert.equal(p.a, '#d9467a');
+  assert.equal(decodeShare(encodeShare(p)).a, '#d9467a');
+  const evil = sanitizeShare({ ...p, a: 'red;background:url(x)' });
+  assert.equal(evil.a, DEFAULT_ACCENT);
+  const old = { ...p }; delete old.a;           // links made before v1.1 still work
+  assert.equal(sanitizeShare(old).a, DEFAULT_ACCENT);
+  assert.equal(mixHex('#000000', '#ffffff', 0.5), '#808080');
+  assert.equal(onAccent('#2f8f83'), '#ffffff');
+  assert.equal(onAccent('#f1e05a'), '#0b0d0e');
+});

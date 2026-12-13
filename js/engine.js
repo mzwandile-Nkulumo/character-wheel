@@ -99,6 +99,27 @@ export function computeSheet(state, now = new Date()) {
   };
 }
 
+// ---------- colour ----------
+export const DEFAULT_ACCENT = '#2f8f83';
+export const ACCENT_PRESETS = [
+  ['Teal', '#2f8f83'], ['Emerald', '#3fa34d'], ['Ocean', '#3b7dd8'], ['Violet', '#8a5cf6'],
+  ['Rose', '#d9467a'], ['Crimson', '#c0392b'], ['Amber', '#d49a1f'], ['Slate', '#6b7d8c'],
+];
+export const isHex = (v) => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v);
+const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+// mix two #rrggbb colours: t = 0 -> a, t = 1 -> b
+export function mixHex(a, b, t) {
+  const A = rgb(a), B = rgb(b);
+  return '#' + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, '0')).join('');
+}
+// WCAG relative luminance, 0 (black) .. 1 (white)
+export function luminance(h) {
+  const [r, g, b] = rgb(h).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+// readable text colour on top of an accent fill
+export const onAccent = (h) => (luminance(h) > 0.4 ? '#0b0d0e' : '#ffffff');
+
 // Radar scale: at least 5 levels, grows with your best area.
 export const niceMax = (v) => Math.max(5, Math.ceil(v));
 
@@ -119,6 +140,7 @@ export function buildShare(state, sheet, { includeRatings = false, now = Date.no
     r: sheet.rank,
     t: Math.floor(now / 1000),
     c: sheet.cats.map((c) => [c.name, c.color, c.icon || '', r2(c.value)]),
+    a: state.settings?.accent || DEFAULT_ACCENT,
   };
   if (includeRatings) {
     const rv = latestReview(state);
@@ -148,6 +170,7 @@ export function sanitizeShare(o) {
     v: 1, id, n: str(o.n, 40) || 'Player', m: str(o.m, 80),
     l: Math.round(num(o.l, 1, 999, 1)), f: num(o.f, 0, 1, 0), x: Math.round(num(o.x, 0, 1e8, 0)),
     s: Math.round(num(o.s, 0, 1e5, 0)), k: str(o.k, 50), r: str(o.r, 20), t: num(o.t, 0, 1e11, 0), c,
+    a: isHex(o.a) ? o.a.toLowerCase() : DEFAULT_ACCENT, // older links without a colour get the default
   };
   if (Array.isArray(o.w) && o.w.length === c.length) {
     p.w = o.w.map((x) => (x === null ? null : num(x, 0, 10, null)));

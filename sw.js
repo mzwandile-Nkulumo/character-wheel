@@ -1,5 +1,5 @@
 // Offline-first service worker. Bump CACHE when you deploy changes so clients update.
-const CACHE = 'character-wheel-v1.0.0';
+const CACHE = 'character-wheel-v1.1.0';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/engine.js', './js/store.js', './js/wheel.js', './js/card.js', './js/defaults.js',

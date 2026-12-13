@@ -3,11 +3,12 @@ import { load, persist, normalize, uid } from './store.js';
 import {
   computeSheet, dateKey, weekKey, addDays, dailyCounts, latestReview, niceMax,
   buildShare, encodeShare, decodeShare, extractCode, rankFor,
+  ACCENT_PRESETS, DEFAULT_ACCENT, onAccent, mixHex, isHex,
 } from './engine.js';
 import { wheelSVG, esc } from './wheel.js';
 import { cardPNG } from './card.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -95,8 +96,19 @@ function levelUp(before, after) {
 }
 
 // ---------- views ----------
+function applyTheme(accent = state.settings.accent) {
+  const root = document.documentElement;
+  root.dataset.theme = state.settings.theme;
+  root.style.setProperty('--accent-base', accent);
+  root.style.setProperty('--on-accent', onAccent(accent));
+}
+
+// a friend's wheel is drawn in the colour they chose
+const friendStroke = (p) => mixHex(p.a || DEFAULT_ACCENT, '#ffffff', 0.3);
+const friendFill = (p) => `${p.a || DEFAULT_ACCENT}47`;
+
 function render() {
-  document.documentElement.dataset.theme = state.settings.theme;
+  applyTheme();
   const S = sheet();
   $('#top-meta').innerHTML = state.profile.onboarded
     ? `<span class="chip">LV ${S.overall.level}</span>${S.streak ? `<span class="chip warn">▲ ${S.streak}</span>` : ''}` : '';
@@ -220,7 +232,7 @@ function shareURL(p = myPayload()) { return `${location.origin}${location.pathna
 
 function friendCard(p, { self = false, compact = false } = {}) {
   const max = niceMax(Math.max(...p.c.map((c) => c[3])));
-  const series = [{ values: p.c.map((c) => c[3] / max), stroke: 'var(--accent-hi)', fill: 'var(--accent-fill)', dots: true }];
+  const series = [{ values: p.c.map((c) => c[3] / max), stroke: friendStroke(p), fill: friendFill(p), dots: true }];
   if (p.w) series.push({ values: p.w.map((v) => (v || 0) / 10), stroke: 'var(--warn)', dashed: true, width: 1.5 });
   return `<div class="fcard ${compact ? 'compact' : ''}">
     <div class="fwheel">${wheelSVG({ axes: p.c.map(([n, color, , v]) => ({ label: n, sub: `Lv ${Math.floor(v)}`, color })), series, labels: !compact })}</div>
@@ -266,11 +278,11 @@ function openFriend(id) {
   const mine = new Map(S.cats.map((c) => [c.name.toLowerCase(), c]));
   const shared = p.c.filter((c) => mine.has(c[0].toLowerCase())).length;
   const max = niceMax(Math.max(...p.c.map((c) => c[3]), ...S.cats.map((c) => c.value)));
-  const series = [{ values: p.c.map((c) => c[3] / max), stroke: 'var(--accent-hi)', fill: 'var(--accent-fill)', dots: true }];
-  if (shared >= 3) series.push({ values: p.c.map((c) => (mine.get(c[0].toLowerCase())?.value || 0) / max), stroke: 'var(--warn)', dashed: true, width: 1.5 });
+  const series = [{ values: p.c.map((c) => c[3] / max), stroke: friendStroke(p), fill: friendFill(p), dots: true }];
+  if (shared >= 3) series.push({ values: p.c.map((c) => (mine.get(c[0].toLowerCase())?.value || 0) / max), stroke: 'var(--accent-hi)', dashed: true, width: 1.8 });
   openModal(`<div class="mhead"><div><h2>${esc(p.n)}</h2><div class="accent small">${esc(p.r)} · ${esc(p.k)} · LV ${p.l}</div></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
     <div class="wheel">${wheelSVG({ axes: p.c.map(([n, color, , v]) => ({ label: n, sub: `Lv ${Math.floor(v)}`, color })), series })}</div>
-    ${shared >= 3 ? `<div class="legend muted small"><span><i class="ln"></i>${esc(p.n)}</span><span><i class="ln dash"></i>you</span></div>` : ''}
+    ${shared >= 3 ? `<div class="legend muted small"><span><i class="ln" style="border-color:${friendStroke(p)}"></i>${esc(p.n)}</span><span><i class="ln dash" style="border-color:var(--accent-hi)"></i>you</span></div>` : ''}
     <table class="cmp"><thead><tr><th>Area</th><th>${esc(p.n)}</th><th>You</th></tr></thead><tbody>
     ${p.c.map(([n, color, , v]) => { const m = mine.get(n.toLowerCase()); return `<tr><td><span class="dot sm" style="--c:${color}"></span>${esc(n)}</td><td>Lv ${Math.floor(v)}</td><td>${m ? `Lv ${m.level}` : '—'}</td></tr>`; }).join('')}
     </tbody></table>
@@ -315,6 +327,12 @@ function viewMe() {
     <label>Name<input data-chg="name" maxlength="40" value="${esc(P.name)}"></label>
     <label>Motto <small class="muted">(shown on your card)</small><input data-chg="motto" maxlength="80" value="${esc(P.motto)}" placeholder="e.g. Fear is your ego"></label>
     <label>Theme<select data-chg="theme">${['dark', 'light', 'auto'].map((t) => `<option ${state.settings.theme === t ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label>Accent colour <small class="muted">(also colours your wheel on friends' screens)</small></label>
+    <div class="swatches" role="radiogroup" aria-label="Accent colour">
+      ${ACCENT_PRESETS.map(([n, c]) => `<button class="swatch ${state.settings.accent === c ? 'on' : ''}" data-act="accent" data-c="${c}" style="--sw:${c}" role="radio" aria-checked="${state.settings.accent === c}" title="${n}" aria-label="${n}"></button>`).join('')}
+      <label class="swatch custom ${ACCENT_PRESETS.some(([, c]) => c === state.settings.accent) ? '' : 'on'}" style="--sw:${esc(state.settings.accent)}" title="Custom colour">
+        <span aria-hidden="true">+</span><input type="color" data-chg="accent" value="${esc(state.settings.accent)}" aria-label="Custom accent colour"></label>
+    </div>
   </section>
   <section class="card">
     <div class="row between"><h2>Categories</h2><button class="btn ghost sm" data-act="edit-cat" ${state.categories.length >= 12 ? 'disabled' : ''}>+ New</button></div>
@@ -575,6 +593,7 @@ const ACTS = {
     const f = state.party.find((x) => x.id === el.dataset.id);
     if (f && confirm(`Remove ${f.p.n} from your party?`)) { state.party = state.party.filter((x) => x !== f); closeModal(); commit(); }
   },
+  accent: (el) => setAccent(el.dataset.c),
   'rm-avatar': () => { state.profile.avatar = null; commit(); },
   export: () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
@@ -600,6 +619,7 @@ document.addEventListener('change', async (e) => {
   else if (k === 'motto') { state.profile.motto = el.value.trim().slice(0, 80); persist(state); }
   else if (k === 'theme') { state.settings.theme = el.value; commit(); }
   else if (k === 'ratings') { showRatings = el.checked; render(); }
+  else if (k === 'accent') { setAccent(el.value); }
   else if (k === 'share-ratings') { state.settings.shareRatings = el.checked; commit(); }
   else if (k === 'logfilter') { logFilter = el.value; logLimit = 40; render(); }
   else if (k === 'avatar' && el.files[0]) {
@@ -624,6 +644,15 @@ document.addEventListener('submit', (e) => {
   if (!p) { toast("That doesn't look like a character link"); return; }
   if (addFriend(p)) input.value = '';
 });
+
+// live preview while dragging the custom colour picker (saved on 'change')
+document.addEventListener('input', (e) => { if (e.target.dataset.chg === 'accent' && isHex(e.target.value)) applyTheme(e.target.value); });
+
+function setAccent(c) {
+  if (!isHex(c)) return;
+  state.settings.accent = c.toLowerCase();
+  commit();
+}
 
 window.addEventListener('hashchange', handleHash);
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (tab === 'me') render(); });
