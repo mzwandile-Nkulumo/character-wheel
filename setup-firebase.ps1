@@ -23,7 +23,8 @@ function Get-FbJson {
 }
 
 Write-Host "[1/6] Firebase login (a browser window opens)..." -ForegroundColor Cyan
-Invoke-Native { fb login } "firebase login"
+$who = (fb login:list --json 2>$null | Out-String)
+if ($who -match '"email"') { Write-Host "  already logged in" } else { Invoke-Native { fb login } "firebase login" }
 
 if (-not $ProjectId) {
   $suffix = -join ((97..122) + (48..57) | Get-Random -Count 6 | ForEach-Object { [char]$_ })
