@@ -300,3 +300,21 @@ fieldset.choice label { font-weight: normal; margin: 0; }
 .brand .logo { border-radius: 5px; display: block; }
 .tagline { font-weight: 700; margin: -4px 0 0; }
 .ob-logo { display: block; margin: 4px auto 10px; border-radius: 18px; }
+
+/* mobile polish (v2.4.1) */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+/* iOS Safari zooms into any field under 16px and stays zoomed */
+input:not([type=checkbox]):not([type=range]):not([type=color]), select, textarea { font-size: 16px; }
+select[data-chg="logfilter"] { font-size: 16px; }
+.xpin input { font-size: 16px; }
+dialog { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+@media (max-width: 600px) {
+  dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  #modal-body { padding: 16px 14px calc(16px + env(safe-area-inset-bottom)); }
+}
+.ob-title { text-transform: none; letter-spacing: .02em; font-size: 17px; margin: 4px 0 8px; }
+.ob-logo { width: 64px; height: 64px; margin: 0 auto 8px; }
+.onboard p { margin: 0 0 6px; }
+.onboard fieldset.acct-fs { text-align: left; margin-top: 14px; }
+.onboard fieldset.acct-fs legend { font-size: 13px; padding: 0 4px; }
+.onboard fieldset.acct-fs p { margin: 8px 0 0; }

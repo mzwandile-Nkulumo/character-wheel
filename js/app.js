@@ -11,7 +11,7 @@ import { cardPNG } from './card.js';
 import * as sync from './sync.js';
 import { metaOf, hash, mergeStates } from './merge.js';
 
-const VERSION = '2.4.0';
+const VERSION = '2.4.1';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -1167,16 +1167,14 @@ function onboarding() {
   if (state.profile.onboarded || dialog.open) return;
   openModal(`<form id="ob" class="form onboard">
     <img class="ob-logo" src="icons/icon.svg" width="76" height="76" alt="LifeForge">
-    <div class="eyebrow">// LIFEFORGE · NEW CHARACTER</div>
-    <p class="tagline">Build yourself. Build together.</p>
-    <h2>Turn your life into a character sheet</h2>
-    <p class="muted">Log quests, earn XP and level up the 8 areas of your wheel: Faith, Studies, Building, Relationships, Health, Money, Creativity and Rest. You can rename or replace any of them later.</p>
-    <p class="muted small">👥 Join a group to see each other's wheels and quests and vote on custom quests. 🔒 Private notes are never shared with your group.</p>
+    <div class="eyebrow">// NEW CHARACTER</div>
+    <h2 class="ob-title">Build yourself. Build together.</h2>
+    <p class="muted small">Log quests, earn XP and level up the 8 areas of your life. Join a group to vote on custom quests together. Your private notes stay private.</p>
     <label>Character name<input name="pname" required maxlength="40" autocomplete="nickname"></label>
-    ${sync.configured() ? `<fieldset class="choice"><legend class="small">Account <span class="muted">(recommended: your progress on all your devices)</span></legend>
-      <label>Email<input name="email" type="email" maxlength="120" autocomplete="email"></label>
+    ${sync.configured() ? `<fieldset class="choice acct-fs"><legend>Account <span class="muted">· optional</span></legend>
+      <label>Email<input name="email" type="email" maxlength="120" autocomplete="email" inputmode="email" autocapitalize="off"></label>
       <label>Password<input name="pw" type="password" autocomplete="new-password" placeholder="at least 6 characters"></label>
-      <p class="faint small">Leave these blank to play on this device only. You can add an account later in Me.</p></fieldset>` : ''}
+      <p class="faint small">Keeps your progress on all your devices. Leave blank to play on this phone only.</p></fieldset>` : ''}
     <p class="err small" role="alert" hidden></p>
     <button class="btn primary wide">Begin</button>
     ${sync.configured() ? '<button type="button" class="btn ghost wide" data-act="account" data-mode="signin">I already have an account: sign in</button>' : ''}
