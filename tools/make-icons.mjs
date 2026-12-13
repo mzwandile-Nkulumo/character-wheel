@@ -1,15 +1,15 @@
-// Generates the app icons (PNG + SVG) with no dependencies: node tools/make-icons.mjs
+// Generates the LifeForge app icons (PNG + SVG) with no dependencies: node tools/make-icons.mjs
+// Mark: a tall hexagon (shield) outline with a diamond inside, white on a dark tile.
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 
-const BG = [11, 13, 14], RING = [35, 41, 43], FILL = [47, 143, 131], EDGE = [103, 194, 180];
-const N = 8, SHAPE = [0.92, 0.7, 0.85, 0.55, 0.95, 0.6, 0.78, 0.66]; // a lived-in wheel
-const SCALE = 0.36; // radius as fraction of size (fits the maskable safe zone)
-
-const poly = (size, fr) => Array.from({ length: N }, (_, i) => {
-  const a = -Math.PI / 2 + (i * 2 * Math.PI) / N, r = size * SCALE * fr[i];
-  return [size / 2 + Math.cos(a) * r, size / 2 + Math.sin(a) * r];
-});
+const BG = [30, 32, 35], FG = [242, 242, 240];
+// unit coordinates (0..1), centred; sized to sit inside the maskable safe zone
+const HEX = [[0.5, 0.16], [0.745, 0.3], [0.745, 0.7], [0.5, 0.84], [0.255, 0.7], [0.255, 0.3]];
+const shrink = (p, k) => p.map(([x, y]) => [0.5 + (x - 0.5) * k, 0.5 + (y - 0.5) * k]);
+const HEX_IN = shrink(HEX, 0.8);
+const DIAMOND = [[0.5, 0.33], [0.6, 0.5], [0.5, 0.67], [0.4, 0.5]];
+const scale = (p, s) => p.map(([x, y]) => [x * s, y * s]);
 const inside = (x, y, p) => {
   let c = false;
   for (let i = 0, j = p.length - 1; i < p.length; j = i++) {
@@ -20,9 +20,7 @@ const inside = (x, y, p) => {
 };
 
 function png(size) {
-  const outer = poly(size, Array(N).fill(1)), outerIn = poly(size, Array(N).fill(0.95));
-  const mid = poly(size, Array(N).fill(0.5)), midIn = poly(size, Array(N).fill(0.47));
-  const shape = poly(size, SHAPE), shapeIn = poly(size, SHAPE.map((v) => v - 0.05));
+  const hex = scale(HEX, size), hexIn = scale(HEX_IN, size), dia = scale(DIAMOND, size);
   const SS = 4, raw = Buffer.alloc(size * (size * 4 + 1));
   for (let y = 0; y < size; y++) {
     raw[y * (size * 4 + 1)] = 0;
@@ -30,9 +28,8 @@ function png(size) {
       const acc = [0, 0, 0];
       for (let sy = 0; sy < SS; sy++) for (let sx = 0; sx < SS; sx++) {
         const px = x + (sx + 0.5) / SS, py = y + (sy + 0.5) / SS;
-        let col = BG;
-        if ((inside(px, py, outer) && !inside(px, py, outerIn)) || (inside(px, py, mid) && !inside(px, py, midIn))) col = RING;
-        if (inside(px, py, shape)) col = inside(px, py, shapeIn) ? FILL : EDGE;
+        const on = (inside(px, py, hex) && !inside(px, py, hexIn)) || inside(px, py, dia);
+        const col = on ? FG : BG;
         acc[0] += col[0]; acc[1] += col[1]; acc[2] += col[2];
       }
       const o = y * (size * 4 + 1) + 1 + x * 4;
@@ -53,11 +50,10 @@ function png(size) {
 }
 
 function svg() {
-  const s = 512, pts = (p) => p.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${s} ${s}"><rect width="${s}" height="${s}" rx="112" fill="#0b0d0e"/>
-<polygon points="${pts(poly(s, Array(N).fill(1)))}" fill="none" stroke="#23292b" stroke-width="10"/>
-<polygon points="${pts(poly(s, Array(N).fill(0.5)))}" fill="none" stroke="#23292b" stroke-width="7"/>
-<polygon points="${pts(poly(s, SHAPE))}" fill="#2f8f83" stroke="#67c2b4" stroke-width="14" stroke-linejoin="round"/></svg>`;
+  const s = 512, pts = (p) => p.map(([x, y]) => `${(x * s).toFixed(1)},${(y * s).toFixed(1)}`).join(' ');
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${s} ${s}"><rect width="${s}" height="${s}" rx="112" fill="#1e2023"/>
+<path d="M${pts(HEX)}Z M${pts(HEX_IN.slice().reverse())}Z" fill="#f2f2f0" fill-rule="evenodd"/>
+<polygon points="${pts(DIAMOND)}" fill="#f2f2f0"/></svg>`;
 }
 
 mkdirSync(new URL('../icons/', import.meta.url), { recursive: true });

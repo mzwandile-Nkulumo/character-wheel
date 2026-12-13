@@ -20,7 +20,7 @@ export function cardSVG(p) {
   <rect width="${W}" height="${H}" fill="#0b0d0e"/>
   <rect x="24" y="24" width="${W - 48}" height="${H - 48}" rx="28" fill="#111416" stroke="#23292b" stroke-width="2"/>
   <rect x="24" y="24" width="${W - 48}" height="8" rx="4" fill="${A}"/>
-  ${t(80, 112, 28, A, '// CHARACTER WHEEL', 'letter-spacing="3"')}
+  ${t(80, 112, 28, A, '// LIFEFORGE', 'letter-spacing="3"')}
   ${t(80, 200, 68, '#d8dddc', p.n.toUpperCase(), 'font-weight="700"')}
   ${t(80, 252, 32, HI, `${p.r} · ${p.k}`)}
   ${t(W - 80, 200, 92, '#d8dddc', `LV ${p.l}`, 'text-anchor="end" font-weight="700"')}

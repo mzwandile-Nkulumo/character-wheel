@@ -1,4 +1,6 @@
-# Character Wheel
+# LifeForge
+
+*Build yourself. Build together.* An RPG-inspired, gamified life system (formerly "Character Wheel").
 
 Live at **https://lifeforge.web.app** (Firebase Hosting). The old GitHub Pages address shows a "we've moved" notice.
 

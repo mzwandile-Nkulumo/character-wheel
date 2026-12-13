@@ -296,3 +296,7 @@ fieldset.choice label { font-weight: normal; margin: 0; }
 .chip.signin { cursor: pointer; border-color: var(--accent); color: var(--accent-hi); background: transparent; font: inherit; font-size: 12px; }
 .card.moved { border-color: var(--accent); }
 .card.moved a:not(.btn) { color: var(--accent-hi); }
+.brand { display: flex; align-items: center; gap: 8px; }
+.brand .logo { border-radius: 5px; display: block; }
+.tagline { font-weight: 700; margin: -4px 0 0; }
+.ob-logo { display: block; margin: 4px auto 10px; border-radius: 18px; }

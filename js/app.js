@@ -11,7 +11,7 @@ import { cardPNG } from './card.js';
 import * as sync from './sync.js';
 import { metaOf, hash, mergeStates } from './merge.js';
 
-const VERSION = '2.3.0';
+const VERSION = '2.4.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -638,7 +638,7 @@ const needsMyVote = (p, d = decideProposal(p, memberIds())) => {
 const NEW_HOME = 'https://lifeforge.web.app/';
 function movedBanner() {
   if (!location.hostname.endsWith('github.io')) return '';
-  return `<section class="card moved"><h2>We've moved → <a href="${NEW_HOME}">lifeforge.web.app</a></h2>
+  return `<section class="card moved"><h2>We're now LifeForge → <a href="${NEW_HOME}">lifeforge.web.app</a></h2>
     <p class="muted small">${state.account ? 'You have an account: open the new address and sign in. Everything comes with you.'
       : 'This browser keeps your data per address. To bring it along: <b>Me → Export backup</b> here, then <b>Import backup</b> at the new address, or create an account here first and sign in there.'}</p>
     <a class="btn primary" href="${NEW_HOME}">Open lifeforge.web.app</a></section>`;
@@ -1006,7 +1006,7 @@ function viewMe() {
     <p class="muted small">Every quest you log earns XP for its area and for your overall level. Your overall level needs 100 XP, then 25 more each level. Each area levels separately: 20 XP, then 10 more each level. Your streak counts the days you hit at least 3 daily habits. Your <b>class</b> is the archetype of your strongest area. Two close leaders make a hybrid, and a balanced wheel makes a Polymath.</p>
     <p class="muted small"><b>Group agreement:</b> the standard quests count straight away. A new quest or an XP change earns XP once a majority of your group (you included) approves it. The agreed XP is the median of your XP and every approver's suggestion. Entries for a rejected quest are void.</p>
     <p class="muted small">Ranks: ${['Novice 1', 'Initiate 3', 'Apprentice 5', 'Journeyman 8', 'Adept 12', 'Expert 17', 'Veteran 23', 'Master 30', 'Grandmaster 40', 'Legend 50'].join(' · ')}</p>
-    <p class="faint small">Character Wheel v${VERSION}</p>
+    <p class="faint small">LifeForge v${VERSION} · Build yourself. Build together.</p>
   </section>`;
 }
 
@@ -1166,8 +1166,9 @@ function weeklyReview() {
 function onboarding() {
   if (state.profile.onboarded || dialog.open) return;
   openModal(`<form id="ob" class="form onboard">
-    <pre class="ascii" aria-hidden="true">  .-""-.\n /  ◇   \\\n|  ◇ ◇  |\n \\  ◇   /\n  '-..-'</pre>
-    <div class="eyebrow">// NEW CHARACTER</div>
+    <img class="ob-logo" src="icons/icon.svg" width="76" height="76" alt="LifeForge">
+    <div class="eyebrow">// LIFEFORGE · NEW CHARACTER</div>
+    <p class="tagline">Build yourself. Build together.</p>
     <h2>Turn your life into a character sheet</h2>
     <p class="muted">Log quests, earn XP and level up the 8 areas of your wheel: Faith, Studies, Building, Relationships, Health, Money, Creativity and Rest. You can rename or replace any of them later.</p>
     <p class="muted small">👥 Join a group to see each other's wheels and quests and vote on custom quests. 🔒 Private notes are never shared with your group.</p>
@@ -1274,7 +1275,7 @@ const ACTS = {
   invite: async () => {
     const url = inviteURL();
     if (navigator.share) {
-      try { await navigator.share({ title: `Join ${state.group.name}`, text: `Join my group “${state.group.name}” on Character Wheel:`, url }); } catch { /* cancelled */ }
+      try { await navigator.share({ title: `Join ${state.group.name}`, text: `Join my group “${state.group.name}” on LifeForge:`, url }); } catch { /* cancelled */ }
     } else copyText(url, 'Invite link copied');
   },
   'copy-invite': () => copyText(inviteURL(), 'Invite link copied'),
@@ -1303,7 +1304,7 @@ const ACTS = {
   'rm-avatar': () => { state.profile.avatar = null; commit(); },
   export: () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
-    download(blob, `character-wheel-backup-${dateKey()}.json`);
+    download(blob, `lifeforge-backup-${dateKey()}.json`);
   },
   reset: async () => {
     if (state.account) {
@@ -1348,7 +1349,7 @@ document.addEventListener('change', async (e) => {
       if (state.group) startGroup();
 if (state.account) startAccount();
 window.addEventListener('online', () => scheduleAccountPush(0));
-    } catch { toast("That file isn't a Character Wheel backup"); }
+    } catch { toast("That file isn't a LifeForge backup"); }
     el.value = '';
   }
 });
