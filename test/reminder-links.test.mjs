@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
-import { roundTime, nextOccurrence, googleCalendarUrl, appleCalendarPath } from '../js/reminders.js';
+import { roundTime, nextOccurrence, googleCalendarUrl, calendarFilePath } from '../js/reminders.js';
 
 test('times snap to the nearest 15 minutes and wrap at midnight', () => {
   assert.equal(roundTime('20:07'), '20:00');
@@ -28,10 +28,10 @@ test('Google Calendar link is a daily repeating event in the user time zone', ()
   assert.match(url.searchParams.get('details'), /lifeforge\.web\.app/);
 });
 
-test('Apple Calendar link points at a published daily .ics with an alert', () => {
-  assert.equal(appleCalendarPath('20:07'), 'reminders/2000.ics');
-  assert.equal(appleCalendarPath('06:30'), 'reminders/0630.ics');
-  const file = new URL(`../${appleCalendarPath('20:00')}`, import.meta.url);
+test('device calendar link points at a published daily .ics with an alert', () => {
+  assert.equal(calendarFilePath('20:07'), 'reminders/2000.ics');
+  assert.equal(calendarFilePath('06:30'), 'reminders/0630.ics');
+  const file = new URL(`../${calendarFilePath('20:00')}`, import.meta.url);
   assert.ok(existsSync(file), 'run npm run reminders to generate the calendar files');
   const ics = readFileSync(file, 'utf8');
   for (const line of ['BEGIN:VCALENDAR', 'RRULE:FREQ=DAILY', 'DTSTART:20260101T200000', 'TRIGGER:PT0M', 'END:VCALENDAR']) assert.ok(ics.includes(line), line);

@@ -9,11 +9,11 @@ import {
 import { wheelSVG, esc } from './wheel.js';
 import { cardPNG } from './card.js';
 import * as sync from './sync.js';
-import { validTime, roundTime, googleCalendarUrl, appleCalendarPath } from './reminders.js';
+import { validTime, roundTime, googleCalendarUrl, calendarFilePath } from './reminders.js';
 import { metaOf, hash, mergeStates, accountItems, unpackAccount, PRIVATE_QUEST } from './merge.js';
 import { icon } from './icons.js';
 
-const VERSION = '2.7.0';
+const VERSION = '2.7.1';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -1196,7 +1196,6 @@ function logTutorialQuest() {
 // ----- daily reminder: one tap adds a repeating event (with an alert) to the user's own calendar.
 // No server, no subscription: Google gets a prefilled "new event" link, Apple a static .ics file.
 const REMINDER_PRESETS = ['07:00', '12:30', '18:00', '20:00', '21:30'];
-const isApple = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const fmtTime = (t) => { const [h, m] = t.split(':').map(Number); return new Date(2000, 0, 1, h, m).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); };
 
 function reminderPrompt() {
@@ -1207,12 +1206,12 @@ function reminderPrompt() {
 function openReminder() {
   const saved = validTime(state.settings.reminderChoice) ? state.settings.reminderChoice : '';
   let time = roundTime(saved || '20:00');
-  const apple = isApple();
+  // The .ics file opens in whatever calendar app the device uses by default (Apple Calendar,
+  // Samsung Calendar, Outlook...). Google's link is the fallback for phones with no handler.
   const links = [
-    `<a class="btn wide cal ${apple ? 'ghost' : 'primary'}" data-cal="google" target="_blank" rel="noopener">${icon('calendar')} Add to Google Calendar</a>`,
-    `<a class="btn wide cal ${apple ? 'primary' : 'ghost'}" data-cal="apple" target="_blank" rel="noopener">${icon('calendar')} Add to Apple Calendar</a>`,
+    `<a class="btn wide primary cal" data-cal="device" target="_blank" rel="noopener">${icon('calendar')} Add to my calendar</a>`,
+    `<a class="btn wide ghost sm cal" data-cal="google" target="_blank" rel="noopener">Didn't open? Use Google Calendar</a>`,
   ];
-  if (apple) links.reverse();
   openModal(`<div class="mhead"><div><div class="eyebrow">Daily reminder</div><h2>When do you want to log?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">${icon('x')}</button></div>
     <p class="muted small">Pick a time, then add it to your calendar. It repeats every day and alerts you, with nothing to install or pay for.</p>
     <div class="tchips" role="radiogroup" aria-label="Reminder time">${REMINDER_PRESETS.map((t) => `<button type="button" class="tchip" data-time="${t}" role="radio">${fmtTime(t)}</button>`).join('')}</div>
@@ -1221,8 +1220,8 @@ function openReminder() {
     <p class="small" role="status" hidden></p>
     ${saved ? '<p class="note small">Changing the time? Delete the old <b>Log your LifeForge quests</b> event in your calendar (choose <b>all events</b>), so you only get one alert.</p>' : ''}
     <details class="help small"><summary>How it works</summary>
-      <p class="muted"><b>Google Calendar</b> opens with the daily event filled in. Before you tap Save, check the notification says <b>at time of event</b> (Google uses your default alert).</p>
-      <p class="muted"><b>Apple Calendar</b> (iPhone, iPad, Mac) shows “Add to Calendar”. The alert is already set.</p>
+      <p class="muted"><b>Add to my calendar</b> hands a repeating event to your phone's default calendar app, with the alert already set. On iPhone you'll see “Add to Calendar”. On Android, tap the downloaded file (or Open) and pick your calendar.</p>
+      <p class="muted">If nothing opens it, use <b>Google Calendar</b>: it opens with the event filled in. Before you tap Save, check the notification says <b>at time of event</b>.</p>
       <p class="muted">Times snap to the nearest 15 minutes.</p></details>`);
   const input = modalBody.querySelector('[name=rtime]');
   const status = modalBody.querySelector('[role=status]');
@@ -1232,7 +1231,7 @@ function openReminder() {
     if (input.value !== time) input.value = time;
     modalBody.querySelectorAll('.tchip').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.time === time)));
     modalBody.querySelector('[data-cal=google]').href = googleCalendarUrl(time);
-    modalBody.querySelector('[data-cal=apple]').href = appleCalendarPath(time);
+    modalBody.querySelector('[data-cal=device]').href = calendarFilePath(time);
   };
   set(time);
   modalBody.querySelectorAll('.tchip').forEach((b) => { b.onclick = () => set(b.dataset.time); });

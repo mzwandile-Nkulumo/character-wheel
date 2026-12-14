@@ -1,8 +1,8 @@
 // Daily reminders live in the user's own calendar app, which notifies reliably even when
 // LifeForge is closed and needs no server.
-// - Google Calendar: a pre-filled "new event" link (Android, desktop, any Google account).
-// - Apple Calendar: a static .ics file per 15-minute slot (reminders/HHMM.ics). Opening one in
-//   Safari shows iOS's native "Add to Calendar" sheet with an alert at the exact time.
+// - Device calendar: a static .ics file per 15-minute slot (reminders/HHMM.ics), opened by the
+//   default calendar app (iOS shows its native "Add to Calendar" sheet; alert at the exact time).
+// - Google Calendar: a pre-filled "new event" link, the fallback when nothing handles .ics.
 export const validTime = (value) => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 
 const TITLE = 'Log your LifeForge quests';
@@ -40,7 +40,7 @@ export function googleCalendarUrl(time, now = new Date(), tz = Intl.DateTimeForm
   return `https://calendar.google.com/calendar/render?${q}`;
 }
 
-export const appleCalendarPath = (time) => `reminders/${roundTime(time).replace(':', '')}.ics`;
+export const calendarFilePath = (time) => `reminders/${roundTime(time).replace(':', '')}.ics`;
 
 // iCalendar text: floating local time, daily, with an alert at the start time.
 export function reminderCalendar(time, id, now = new Date()) {
