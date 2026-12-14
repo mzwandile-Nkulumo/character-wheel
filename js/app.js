@@ -9,10 +9,11 @@ import {
 import { wheelSVG, esc } from './wheel.js';
 import { cardPNG } from './card.js';
 import * as sync from './sync.js';
-import { validTime, reminderCalendar } from './reminders.js';
+import { validTime, roundTime, googleCalendarUrl, appleCalendarPath } from './reminders.js';
 import { metaOf, hash, mergeStates, accountItems, unpackAccount, PRIVATE_QUEST } from './merge.js';
+import { icon } from './icons.js';
 
-const VERSION = '2.6.0';
+const VERSION = '2.7.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -639,7 +640,7 @@ function openInvite(inv) {
   if (!sync.configured()) { toast("This copy of the app isn't connected to a group server."); return; }
   if (!state.profile.onboarded) { pendingInvite = inv; onboarding(); return; }
   if (state.group?.id === inv.gid) { tab = 'group'; render(); toast(`You're already in ${state.group.name}`); return; }
-  openModal(`<div class="mhead"><div><div class="eyebrow">// GROUP INVITE</div><h2>Join this group?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+  openModal(`<div class="mhead"><div><div class="eyebrow">Group invite</div><h2>Join this group?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">${icon("x")}</button></div>
     <p class="muted">Members will see your <b>wheel, levels, quest list</b> and your <b>quest log from the last 30 days</b>. Only shared quests and entries appear here. Notes and Only me entries stay private.</p>
     <p class="muted small">New quests and XP changes need the group's approval. Once a majority agrees, a quest earns XP.</p>
     ${state.group ? `<p class="warn small">You'll leave ${esc(state.group.name)} (one group at a time).</p>` : ''}
@@ -697,7 +698,7 @@ function levelUp(before, after) {
   const newRank = after.rank !== before.rank;
   openModal(`<div class="levelup">
     <pre class="ascii" aria-hidden="true">   ╱╲\n  ╱  ╲\n ╱ ▲▲ ╲\n╱______╲</pre>
-    <div class="eyebrow">// LEVEL UP</div>
+    <div class="eyebrow">Level up</div>
     <div class="lv-huge">LV ${after.overall.level}</div>
     <p class="accent">${newRank ? `New rank unlocked: <b>${esc(after.rank)}</b>` : esc(after.rank) + ' · ' + esc(after.className)}</p>
     <p class="muted small">${after.overall.need} XP to the next level.</p>
@@ -736,7 +737,7 @@ function render() {
   applyTheme();
   const S = sheet();
   $('#top-meta').innerHTML = state.profile.onboarded
-    ? `<span class="chip">LV ${S.overall.level}</span>${S.streak ? `<span class="chip warn">▲ ${S.streak}</span>` : ''}${sync.configured() && (!state.account || acct.stale) ? '<button class="chip signin" data-act="account" data-mode="signin">Sign in</button>' : ''}` : '';
+    ? `<span class="chip">LV ${S.overall.level}</span>${S.streak ? `<span class="chip warn" title="Day streak">${icon("flame", 13)}${S.streak}</span>` : ''}${sync.configured() && (!state.account || acct.stale) ? '<button class="chip signin" data-act="account" data-mode="signin">Sign in</button>' : ''}` : '';
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
   const votes = state.group ? remote.proposals.filter((p) => needsMyVote(p)).length : 0;
   const badge = $('.tabs .tbadge');
@@ -751,22 +752,46 @@ function render() {
   const showPrompt = state.profile.onboarded && ['sheet', 'quests'].includes(tab);
   const inTutorial = ['intro', 'quest', 'sheet'].includes(state.settings.tutorial);
   let prompt = '';
-  if (showPrompt && inTutorial) prompt = '<section class="card"><h2>Your first quest</h2><button class="btn ghost sm" data-act="tutorial">Continue tutorial</button></section>';
+  if (showPrompt && inTutorial) prompt = banner('spark', 'Your first quest', 'Pick one real activity and watch your character change.', '<button class="btn primary sm" data-act="tutorial">Continue</button>');
   else if (showPrompt && !state.settings.reminderChoice) prompt = reminderPrompt();
   view.innerHTML = movedBanner() + prompt + views[tab](S);
+  view.dataset.tab = tab;
   if (dialog.open && modalRefresh) modalRefresh();
 }
 
+// a slim call-to-action card: icon tile, title, one line, actions
+function banner(ic, title, text, actions) {
+  return `<section class="card banner"><span class="tile">${icon(ic, 20)}</span><div class="grow"><b>${title}</b><p class="muted small">${text}</p>
+    <div class="row gap wrap">${actions}</div></div></section>`;
+}
+
+function avatarHTML(P, cls = '') {
+  return P.avatar ? `<img class="avatar ${cls}" src="${esc(P.avatar)}" alt="">` : `<div class="avatar glyph ${cls}">${esc((P.name || '?')[0].toUpperCase())}</div>`;
+}
+
+function todayXP() {
+  const today = dateKey();
+  return state.logs.filter((l) => l.date === today).reduce((a, l) => a + logStatus(l, state).xp, 0);
+}
+
 function heroHTML(S) {
-  const P = state.profile;
-  const av = P.avatar ? `<img class="avatar" src="${esc(P.avatar)}" alt="">` : `<div class="avatar glyph">${esc((P.name || '?')[0].toUpperCase())}</div>`;
-  return `<section class="card hero">${av}<div class="hero-info">
-    <div class="row between"><div class="lv">LV ${S.overall.level}</div><div class="muted">${S.totalXP} XP${S.pendingXP ? ` <span class="pill wait" title="Waiting for group approval">+${S.pendingXP} pending</span>` : ''}</div></div>
-    <div class="name">${esc((P.name || 'Player').toUpperCase())}</div>
-    <div class="sub"><span class="accent">${esc(S.rank)}</span> · ${esc(S.className)}${S.streak ? ` · <span class="warn">▲ ${S.streak}-day streak</span>` : ''}</div>
-    <div class="row gap mt">${bar(S.overall.frac)}<span class="muted small nowrap">${S.overall.into}/${S.overall.need}</span></div>
-    ${P.motto ? `<div class="motto">“${esc(P.motto)}”</div>` : ''}
-  </div></section>`;
+  const P = state.profile, O = S.overall;
+  return `<section class="card hero">
+    <div class="hero-top">
+      <div class="ring" style="--p:${Math.min(1, Math.max(0, O.frac)).toFixed(3)}">${avatarHTML(P)}<span class="ring-lv">LV ${O.level}</span></div>
+      <div class="hero-info">
+        <div class="eyebrow">${esc(S.rank)} · ${esc(S.className)}</div>
+        <div class="name">${esc(P.name || 'Player')}</div>
+        ${P.motto ? `<div class="motto">“${esc(P.motto)}”</div>` : ''}
+      </div>
+    </div>
+    <div class="hero-xp"><div class="row between small"><span class="muted">Next level</span><span class="num">${O.into} / ${O.need} XP</span></div>${bar(O.frac)}</div>
+    <div class="hero-stats">
+      <div><b class="num">${S.totalXP}</b><span>Total XP${S.pendingXP ? ` <span class="pill wait" title="Waiting for group approval">+${S.pendingXP}</span>` : ''}</span></div>
+      <div><b class="num">${S.streak ? `${icon('flame', 16)}${S.streak}` : '0'}</b><span>Day streak</span></div>
+      <div><b class="num">+${todayXP()}</b><span>XP today</span></div>
+    </div>
+  </section>`;
 }
 
 function viewSheet(S) {
@@ -837,10 +862,10 @@ function xpCell(l) {
 function logRow(l) {
   const c = catOf(l.catId) || { color: '#888', icon: '?' };
   const time = new Date(l.t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  return `<li class="logrow">${dot(c, 'sm')}<div class="grow"><div>${esc(l.name)}</div>${l.note ? `<div class="muted small">🔒 ${esc(l.note)}</div>` : ''}</div>
-    <span class="muted small">${time}</span>${xpCell(l)}
-    <button class="icon-btn" data-act="note-log" data-id="${esc(l.id)}" aria-label="Edit private note">✎</button>
-    <button class="icon-btn" data-act="del-log" data-id="${esc(l.id)}" aria-label="Delete entry">✕</button></li>`;
+  return `<li class="logrow">${dot(c)}<div class="grow"><div class="lname">${esc(l.name)}</div><div class="muted small">${time}${l.note ? ` · ${icon('lock', 12)} ${esc(l.note)}` : ''}</div></div>
+    <span class="xpc">${xpCell(l)}</span>
+    <button class="icon-btn" data-act="note-log" data-id="${esc(l.id)}" aria-label="Edit private note">${icon("pencil", 15)}</button>
+    <button class="icon-btn" data-act="del-log" data-id="${esc(l.id)}" aria-label="Delete entry">${icon("x", 16)}</button></li>`;
 }
 
 function viewQuests(S) {
@@ -848,7 +873,8 @@ function viewQuests(S) {
   const todays = state.logs.filter((l) => l.date === today);
   const doneToday = new Set(todays.map((l) => l.actionId));
   const daily = state.actions.filter((a) => a.daily);
-  const todayXP = todays.reduce((a, l) => a + logStatus(l, state).xp, 0);
+  const xpToday = todayXP();
+  const doneDaily = daily.filter((a) => doneToday.has(a.id)).length;
   const logs = state.logs.filter((l) => logFilter === 'all' || l.catId === logFilter).slice().reverse();
   const shown = logs.slice(0, logLimit);
   let lastDate = '', book = '';
@@ -859,18 +885,18 @@ function viewQuests(S) {
   if (shown.length) book += '</ul>';
 
   return `<section class="card">
-    <div class="row between"><h2>Today</h2><span class="accent">+${todayXP} XP</span></div>
-    <p class="muted small">${fmtDay(today)} · ${daily.filter((a) => doneToday.has(a.id)).length}/${daily.length} daily habits${S.streak ? ` · ▲ ${S.streak}-day streak` : ''}</p>
+    <div class="row between"><div><h2>Today</h2><p class="muted small">${fmtDay(today)}${S.streak ? ` · ${icon('flame', 13)} ${S.streak}-day streak` : ''}</p></div><span class="xp-big num">+${xpToday}<small>XP</small></span></div>
+    ${daily.length ? `<div class="row gap mt">${bar(doneDaily / daily.length)}<span class="muted small nowrap num">${doneDaily}/${daily.length} daily</span></div>` : ''}
     <div class="chips">${daily.map((a) => { const c = catOf(a.catId); const on = doneToday.has(a.id); const q = questStatus(a, state);
       return `<button class="hchip ${on ? 'on' : ''}" data-act="toggle-daily" data-id="${esc(a.id)}" style="--c:${c.color}" aria-pressed="${on}">
-        <span class="box">${on ? '■' : '□'}</span>${esc(a.name)} <small>+${q.status === 'approved' ? q.xp : a.xp}${q.status === 'pending' ? '?' : ''}</small></button>`; }).join('') || '<p class="muted">No daily habits yet. Mark a quest as “daily” in Me → Categories.</p>'}</div>
+        <span class="box">${on ? icon('check', 14) : ''}</span><span class="grow">${esc(a.name)}</span><small class="num">+${q.status === 'approved' ? q.xp : a.xp}${q.status === 'pending' ? '?' : ''}</small></button>`; }).join('') || '<p class="muted">No daily habits yet. Mark a quest as “daily” in Me → Categories.</p>'}</div>
   </section>
   <section class="card">
-    <div class="row between"><h2>Quests</h2><button class="btn ghost sm" data-act="custom">+ Custom</button></div>
-    <p class="muted small">Quests marked <b>?</b> are waiting for your group's vote. They earn XP once approved.</p>
+    <div class="row between"><h2>Quests</h2><button class="btn ghost sm" data-act="custom">${icon('plus', 16)} Custom</button></div>
+    <p class="muted small">Tap a quest to log it. Quests marked <b>?</b> wait for your group's vote and earn XP once approved.</p>
     ${S.cats.map((c) => { const acts = state.actions.filter((a) => a.catId === c.id && !a.daily);
-      return `<div class="qcat"><button class="qhead" data-act="open-cat" data-id="${esc(c.id)}">${dot(c, 'sm')}<b>${esc(c.name)}</b><span class="muted small">Lv ${c.level} · ${c.into}/${c.need}</span></button>
-      <div class="qgrid">${acts.map((a) => qbtn(a, c)).join('')}<button class="qbtn add" data-act="custom" data-cat="${esc(c.id)}" style="--c:${c.color}">+ other</button></div></div>`; }).join('')}
+      return `<div class="qcat" style="--c:${c.color}"><button class="qhead" data-act="open-cat" data-id="${esc(c.id)}">${dot(c)}<span class="grow"><b>${esc(c.name)}</b><span class="muted small num">Lv ${c.level} · ${c.into}/${c.need} XP</span></span>${icon('right', 16)}</button>
+      <div class="qgrid">${acts.map((a) => qbtn(a, c)).join('')}<button class="qbtn add" data-act="custom" data-cat="${esc(c.id)}" style="--c:${c.color}">${icon('plus', 14)} Other</button></div></div>`; }).join('')}
   </section>
   <section class="card">
     <div class="row between"><h2>Log book</h2>
@@ -903,7 +929,7 @@ function friendCard(p, { compact = false, note = '' } = {}) {
     <div class="finfo">
       <div class="row between"><b class="fname">${esc(p.n)}</b><span class="lv sm">LV ${p.l}</span></div>
       <div class="accent small">${esc(p.r || rankFor(p.l))} · ${esc(p.k)}</div>
-      <div class="muted small">${p.x} XP${p.s ? ` · ▲ ${p.s}-day streak` : ''}${note ? ` · ${note}` : ''}</div>
+      <div class="muted small">${p.x} XP${p.s ? ` · ${p.s}-day streak` : ''}${note ? ` · ${note}` : ''}</div>
       ${p.m && !compact ? `<div class="motto">“${esc(p.m)}”</div>` : ''}
     </div></div>`;
 }
@@ -1010,7 +1036,7 @@ function viewGroup() {
   const status = { live: '● live', connecting: 'connecting…', offline: 'offline · will sync', off: 'offline' }[remote.status] || '';
 
   return `<section class="card ghead">
-    <div class="row between"><div><div class="eyebrow">// GROUP</div><h2 class="gname">${esc(state.group.name)}</h2></div>
+    <div class="row between"><div><div class="eyebrow">Group</div><h2 class="gname">${esc(state.group.name)}</h2></div>
       <span class="chip ${remote.status === 'live' ? '' : 'warn'}">${status}</span></div>
     <p class="muted small">${members.length} member${members.length === 1 ? '' : 's'} · majority vote decides new quests</p>
     <div class="row gap wrap mt">
@@ -1067,10 +1093,10 @@ function openMember(id) {
   const pending = m.sheet?.p ? ` · +${clampInt(m.sheet.p, 0, 1e6, 0)} XP pending` : '';
 
   openModal(`<div class="mhead"><div><h2>${esc(p.n)}${isMe ? ' <span class="muted small">(you)</span>' : ''}</h2>
-      <div class="accent small">${esc(p.r)} · ${esc(p.k)} · LV ${p.l}</div></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+      <div class="accent small">${esc(p.r)} · ${esc(p.k)} · LV ${p.l}</div></div><button class="icon-btn" data-act="close" aria-label="Close">${icon("x")}</button></div>
     <div class="wheel">${wheelSVG({ axes: p.c.map(([n, color, , v]) => ({ label: n, sub: `Lv ${Math.floor(v)}`, color })), series })}</div>
     ${shared >= 3 ? `<div class="legend muted small"><span><i class="ln" style="border-color:${friendStroke(p)}"></i>${esc(p.n)}</span><span><i class="ln dash" style="border-color:var(--accent-hi)"></i>you</span></div>` : ''}
-    <p class="muted small">${p.x} XP${pending}${p.s ? ` · ▲ ${p.s}-day streak` : ''}</p>
+    <p class="muted small">${p.x} XP${pending}${p.s ? ` · ${p.s}-day streak` : ''}</p>
     ${p.m ? `<div class="motto">“${esc(p.m)}”</div>` : ''}
     <h3>Quests</h3>
     ${[...byCat].map(([cat, qs]) => `<div class="mq"><div class="muted small">${esc(cat)}</div><div class="qgrid">${qs.map((q) =>
@@ -1167,36 +1193,66 @@ function logTutorialQuest() {
   showTutorial('sheet');
 }
 
+// ----- daily reminder: one tap adds a repeating event (with an alert) to the user's own calendar.
+// No server, no subscription: Google gets a prefilled "new event" link, Apple a static .ics file.
+const REMINDER_PRESETS = ['07:00', '12:30', '18:00', '20:00', '21:30'];
+const isApple = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const fmtTime = (t) => { const [h, m] = t.split(':').map(Number); return new Date(2000, 0, 1, h, m).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); };
+
 function reminderPrompt() {
-  return `<section class="card"><h2>When would you like to log?</h2>
-    <p class="muted small">Add a daily reminder to your phone calendar.</p>
-    <div class="row gap wrap"><button class="btn primary sm" data-act="reminder">Choose a time</button>
-    <button class="btn ghost sm" data-act="skip-reminder">Skip</button></div></section>`;
+  return banner('bell', 'When do you want to log?', 'Add a daily reminder to your calendar in one tap.',
+    '<button class="btn primary sm" data-act="reminder">Pick a time</button><button class="btn ghost sm" data-act="skip-reminder">Not now</button>');
 }
 
 function openReminder() {
-  const saved = state.settings.reminderChoice;
-  openModal(`<form id="reminder" class="form"><h2>Daily reminder</h2>
-    <label>Remind me at<input type="time" name="time" required value="${validTime(saved) ? saved : '20:00'}"></label>
-    <p class="muted small">Open the calendar file and save the daily event with its alert. To change or stop an imported reminder, edit the series in your calendar.</p>
-    <button class="btn primary wide">Add to calendar</button>
-    <button type="button" class="btn ghost wide" data-act="close">Close</button>
-    <p class="small" role="status" hidden></p></form>`);
-  const form = $('#reminder');
-  form.onsubmit = async (event) => {
-    event.preventDefault();
-    const time = form.elements.time.value;
-    if (!validTime(time)) return;
-    const file = new File([reminderCalendar(time, state.profile.id)], 'lifeforge-reminder.ics', { type: 'text/calendar' });
-    const status = form.querySelector('[role=status]');
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'LifeForge daily reminder' }); }
-      catch (error) { if (error.name === 'AbortError') return; download(file, file.name); }
-    } else download(file, file.name);
-    state.settings.reminderChoice = time;
-    save(); render(); status.hidden = false;
-    status.textContent = 'Open the file in your calendar, save the event, and check that its alert is enabled.';
+  const saved = validTime(state.settings.reminderChoice) ? state.settings.reminderChoice : '';
+  let time = roundTime(saved || '20:00');
+  const apple = isApple();
+  const links = [
+    `<a class="btn wide cal ${apple ? 'ghost' : 'primary'}" data-cal="google" target="_blank" rel="noopener">${icon('calendar')} Add to Google Calendar</a>`,
+    `<a class="btn wide cal ${apple ? 'primary' : 'ghost'}" data-cal="apple" target="_blank" rel="noopener">${icon('calendar')} Add to Apple Calendar</a>`,
+  ];
+  if (apple) links.reverse();
+  openModal(`<div class="mhead"><div><div class="eyebrow">Daily reminder</div><h2>When do you want to log?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">${icon('x')}</button></div>
+    <p class="muted small">Pick a time, then add it to your calendar. It repeats every day and alerts you, with nothing to install or pay for.</p>
+    <div class="tchips" role="radiogroup" aria-label="Reminder time">${REMINDER_PRESETS.map((t) => `<button type="button" class="tchip" data-time="${t}" role="radio">${fmtTime(t)}</button>`).join('')}</div>
+    <label>Or choose your own time<input type="time" name="rtime" step="900" value="${time}"></label>
+    <div class="stack">${links.join('')}</div>
+    <p class="small" role="status" hidden></p>
+    ${saved ? '<p class="note small">Changing the time? Delete the old <b>Log your LifeForge quests</b> event in your calendar (choose <b>all events</b>), so you only get one alert.</p>' : ''}
+    <details class="help small"><summary>How it works</summary>
+      <p class="muted"><b>Google Calendar</b> opens with the daily event filled in. Before you tap Save, check the notification says <b>at time of event</b> (Google uses your default alert).</p>
+      <p class="muted"><b>Apple Calendar</b> (iPhone, iPad, Mac) shows “Add to Calendar”. The alert is already set.</p>
+      <p class="muted">Times snap to the nearest 15 minutes.</p></details>`);
+  const input = modalBody.querySelector('[name=rtime]');
+  const status = modalBody.querySelector('[role=status]');
+  const set = (t) => {
+    if (!validTime(t)) return;
+    time = roundTime(t);
+    if (input.value !== time) input.value = time;
+    modalBody.querySelectorAll('.tchip').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.time === time)));
+    modalBody.querySelector('[data-cal=google]').href = googleCalendarUrl(time);
+    modalBody.querySelector('[data-cal=apple]').href = appleCalendarPath(time);
   };
+  set(time);
+  modalBody.querySelectorAll('.tchip').forEach((b) => { b.onclick = () => set(b.dataset.time); });
+  input.onchange = () => set(input.value);
+  modalBody.querySelectorAll('[data-cal]').forEach((a) => {
+    a.onclick = () => {
+      state.settings.reminderChoice = time;
+      save();
+      status.hidden = false;
+      status.textContent = `Set for ${fmtTime(time)} every day. Save the event in ${a.dataset.cal === 'google' ? 'Google Calendar' : 'your calendar'} to finish.`;
+      setTimeout(render, 0);
+    };
+  });
+}
+
+function reminderCard() {
+  const t = state.settings.reminderChoice;
+  return `<section class="card"><div class="row gap"><span class="tile">${icon('bell', 20)}</span><div class="grow"><h2>Daily reminder</h2>
+    <p class="muted small">${validTime(t) ? `Every day at <b>${fmtTime(t)}</b>, in your calendar.` : 'A daily nudge to log your quests, in your own calendar.'}</p></div></div>
+    <button class="btn ${validTime(t) ? 'ghost' : 'primary'} mt" data-act="reminder">${validTime(t) ? 'Change time' : 'Set a reminder'}</button></section>`;
 }
 
 function viewMe() {
@@ -1205,7 +1261,7 @@ function viewMe() {
   return `<section class="card">
     <h2>Profile</h2>
     <div class="row gap">
-      ${P.avatar ? `<img class="avatar sm" src="${esc(P.avatar)}" alt="">` : `<div class="avatar sm glyph">${esc((P.name || '?')[0].toUpperCase())}</div>`}
+      ${avatarHTML(P, 'sm')}
       <div class="grow">
         <label class="btn ghost sm">Change portrait<input type="file" accept="image/*" data-chg="avatar" hidden></label>
         ${P.avatar ? '<button class="btn ghost sm" data-act="rm-avatar">Remove</button>' : ''}
@@ -1226,15 +1282,13 @@ function viewMe() {
     <p class="muted small">Try a quest and see how it changes your character.</p>
     <button class="btn ghost" data-act="tutorial" data-step="intro">Open tutorial</button></section>
   ${accountCard()}
-  <section class="card"><h2>Daily reminder</h2>
-    <p class="muted small">${validTime(state.settings.reminderChoice) ? `Last calendar export: ${state.settings.reminderChoice} (local time).` : 'Choose a time to log your quests each day.'}</p>
-    <button class="btn ghost" data-act="reminder">Set up calendar reminder</button></section>
+  ${reminderCard()}
   <section class="card">
     <div class="row between"><h2>Categories</h2><button class="btn ghost sm" data-act="edit-cat" ${state.categories.length >= 12 ? 'disabled' : ''}>+ New</button></div>
     <p class="muted small">Each category is one spoke of your wheel with its own quests and level. You need 3–12. Choose Only me when adding a quest to keep it private. Shared custom quests go to your group for approval.</p>
     <ul class="catlist">${state.categories.map((c, i) => `<li>${dot(c, 'sm')}<div class="grow"><b>${esc(c.name)}</b><div class="muted small">${esc(c.archetype || '—')} · ${state.actions.filter((a) => a.catId === c.id).length} quests</div></div>
-      <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
-      <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="1" ${i === state.categories.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
+      <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">${icon("up", 16)}</button>
+      <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="1" ${i === state.categories.length - 1 ? 'disabled' : ''} aria-label="Move down">${icon("down", 16)}</button>
       <button class="btn ghost sm" data-act="edit-cat" data-id="${esc(c.id)}">Edit</button></li>`).join('')}</ul>
   </section>
   <section class="card">
@@ -1267,7 +1321,7 @@ function editCategory(id) {
 
   const draw = () => {
     openModal(`<form id="catform" class="form">
-      <div class="mhead"><h2>${isNew ? 'New category' : 'Edit category'}</h2><button type="button" class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+      <div class="mhead"><h2>${isNew ? 'New category' : 'Edit category'}</h2><button type="button" class="icon-btn" data-act="close" aria-label="Close">${icon("x")}</button></div>
       <label>Name<input name="cname" required maxlength="24" value="${esc(cat.name)}"></label>
       <div class="row gap">
         <label class="grow">Archetype<input name="arch" maxlength="20" value="${esc(cat.archetype)}" placeholder="e.g. Scholar"></label>
@@ -1281,7 +1335,7 @@ function editCategory(id) {
         <input name="ax" type="number" min="1" max="100" value="${a.xp}" aria-label="XP">
         <label class="chk small"><input type="checkbox" name="ad" ${a.daily ? 'checked' : ''}>daily</label>
         <label class="chk small"><input type="checkbox" name="personal" ${a.private ? 'checked' : ''} ${state.actions.some((x) => x.id === a.id) ? 'disabled' : ''}>Only me</label>
-        <button type="button" class="icon-btn" data-rm="${i}" aria-label="Remove quest">✕</button>
+        <button type="button" class="icon-btn" data-rm="${i}" aria-label="Remove quest">${icon("x", 16)}</button>
         ${a.id && state.actions.some((x) => x.id === a.id) ? `<div class="act-st">${pill(questStatus(a, state).status)}</div>` : ''}</div>`).join('')}</div>
       <button type="button" class="btn ghost sm" id="addact">+ Add quest</button>
       <div class="row gap end mt">${isNew ? '' : '<button type="button" class="btn danger" id="delcat">Delete</button><span class="grow"></span>'}
@@ -1360,7 +1414,7 @@ function openCategory(id) {
 
 function customQuest(catId) {
   openModal(`<form id="cq" class="form">
-    <div class="mhead"><h2>Custom quest</h2><button type="button" class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+    <div class="mhead"><h2>Custom quest</h2><button type="button" class="icon-btn" data-act="close" aria-label="Close">${icon("x")}</button></div>
     <p class="muted small">Shared quests go to your group for a vote. Choose Only me to earn personal XP and keep the quest off your group wheel.</p>
     <label>Area<select name="cat">${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === catId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
     <label>What did you do?<input name="qname" required maxlength="40" placeholder="e.g. Fixed my bike"></label>
@@ -1399,7 +1453,7 @@ function weeklyReview() {
   const prevWeeks = Object.keys(state.reviews).filter((k) => k < wk).sort().reverse();
   const prev = prevWeeks.length ? state.reviews[prevWeeks[0]] : {};
   openModal(`<form id="rv" class="form">
-    <div class="mhead"><div><h2>Weekly check-in</h2><div class="muted small">${esc(wk)} · how did each area actually feel?</div></div><button type="button" class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
+    <div class="mhead"><div><h2>Weekly check-in</h2><div class="muted small">${esc(wk)} · how did each area actually feel?</div></div><button type="button" class="icon-btn" data-act="close" aria-label="Close">${icon("x")}</button></div>
     ${state.categories.map((c) => { const v = cur[c.id] ?? prev[c.id] ?? 5;
       return `<label class="slider">${dot(c, 'sm')}<span class="grow">${esc(c.name)}</span><output>${v}</output>
         <input type="range" min="1" max="10" name="${esc(c.id)}" value="${v}" style="--c:${c.color}"></label>`; }).join('')}

@@ -1,12 +1,13 @@
 {
   "name": "character-wheel",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "private": true,
   "type": "module",
   "description": "Life OS character sheet as an installable PWA. Static, no build step.",
   "scripts": {
     "test": "node --test test/",
     "icons": "node tools/make-icons.mjs",
+    "reminders": "node tools/make-reminders.mjs",
     "serve": "npx --yes http-server -c-1 -p 8080 ."
   }
 }
