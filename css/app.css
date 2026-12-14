@@ -318,3 +318,16 @@ dialog { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scroll
 .onboard fieldset.acct-fs { text-align: left; margin-top: 14px; }
 .onboard fieldset.acct-fs legend { font-size: 13px; padding: 0 4px; }
 .onboard fieldset.acct-fs p { margin: 8px 0 0; }
+
+.auth-form { max-width: 25rem; margin: auto; display: grid; gap: .8rem; text-align: left; }
+.auth-brand { display: flex; align-items: center; gap: .6rem; font-weight: 700; }
+.auth-form h2 { text-transform: none; letter-spacing: normal; font-size: 1.6rem; }
+.auth-form h2::before { content: none; }
+.auth-form h2, .auth-form p, .auth-form label { margin: 0; }
+.auth-link { justify-self: start; background: none; border: 0; padding: .45rem 0; font: inherit; font-size: .9rem; color: var(--accent-hi); cursor: pointer; }
+.auth-form [hidden] { display: none; }
+
+.act-row { grid-template-columns: minmax(0, 1fr) 64px auto; }
+.act-row [name=an] { grid-column: 1; }
+.act-row [data-rm] { grid-column: 3; grid-row: 1; }
+.act-row .chk { grid-row: 2; }

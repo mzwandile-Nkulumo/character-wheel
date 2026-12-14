@@ -1,4 +1,5 @@
 // Local-only persistence. Everything you log lives in this browser's storage.
+import { validTime } from './reminders.js';
 import { DEFAULT_CATEGORIES, DEFAULT_ACTIONS } from './defaults.js';
 
 const KEY = 'character-wheel.v1';
@@ -30,11 +31,12 @@ export function normalize(raw = {}) {
   const actions = (Array.isArray(r.actions) ? r.actions : hasCats ? [] : DEFAULT_ACTIONS)
     .filter((a) => catIds.has(a.catId))
     .map((a) => ({ id: s(a.id, 60) || uid(), catId: a.catId, name: s(a.name, 40) || 'Quest', xp: clampInt(a.xp, 1, 100, 1), daily: !!a.daily,
-      ...(pid(a.proposalId) ? { proposalId: a.proposalId } : {}) }));
+      ...(a.private === true ? { private: true } : pid(a.proposalId) ? { proposalId: a.proposalId } : {}) }));
+  const privateIds = new Set(actions.filter((a) => a.private).map((a) => a.id));
   const logs = (Array.isArray(r.logs) ? r.logs : [])
     .filter((l) => l && catIds.has(l.catId) && /^\d{4}-\d{2}-\d{2}$/.test(l.date))
     .map((l) => ({ id: s(l.id, 60) || uid(), t: Number(l.t) || 0, date: l.date, actionId: s(l.actionId, 60), catId: l.catId,
-      name: s(l.name, 40), xp: clampInt(l.xp, 1, 100, 1), note: s(l.note, 280), ...(pid(l.proposalId) ? { proposalId: l.proposalId } : {}) }))
+      name: s(l.name, 40), xp: clampInt(l.xp, 1, 100, 1), note: s(l.note, 280), ...(l.private === true || privateIds.has(l.actionId) ? { private: true } : pid(l.proposalId) ? { proposalId: l.proposalId } : {}) }))
     .sort((a, b) => a.t - b.t);
   const reviews = {};
   for (const [wk, sc] of Object.entries(r.reviews || {})) {
@@ -60,6 +62,7 @@ export function normalize(raw = {}) {
     version: 2, profile, categories, actions, logs, reviews, group, decisions, outbox,
     account: r.account && typeof r.account.email === 'string' ? { email: s(r.account.email, 120) } : null,
     settings: {
+      reminderChoice: st.reminderChoice === 'skip' || validTime(st.reminderChoice) ? st.reminderChoice : '',
       theme: ['auto', 'dark', 'light'].includes(st.theme) ? st.theme : 'dark',
       accent: HEX.test(st.accent) ? st.accent.toLowerCase() : '#2f8f83',
       shareRatings: !!st.shareRatings,
@@ -70,11 +73,27 @@ export function normalize(raw = {}) {
 export function load() {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return normalize(JSON.parse(raw));
+    if (raw) {
+      const saved = JSON.parse(raw);
+      const personal = JSON.parse(localStorage.getItem(KEY + '.personal') || 'null');
+      if (personal && personal.profile === saved.profile?.id && personal.email === (saved.account?.email || '')) {
+        saved.actions = [...(saved.actions || []), ...personal.actions];
+        saved.logs = [...(saved.logs || []), ...personal.logs];
+      }
+      return normalize(saved);
+    }
   } catch { /* corrupt or blocked storage: start fresh */ }
   return normalize({});
 }
 
 export function persist(state) {
-  try { localStorage.setItem(KEY, JSON.stringify(state)); return true; } catch { return false; }
+  try {
+    // Older installed clients read KEY and do not understand the privacy flag.
+    const actions = state.actions.filter((a) => a.private), logs = state.logs.filter((l) => l.private);
+    if (actions.length || logs.length) {
+      localStorage.setItem(KEY + '.personal', JSON.stringify({ profile: state.profile.id, email: state.account?.email || '', actions, logs }));
+    } else localStorage.removeItem(KEY + '.personal');
+    localStorage.setItem(KEY, JSON.stringify({ ...state, actions: state.actions.filter((a) => !a.private), logs: state.logs.filter((l) => !l.private) }));
+    return true;
+  } catch { return false; }
 }

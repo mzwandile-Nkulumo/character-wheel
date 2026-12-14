@@ -114,14 +114,21 @@ const fromDecision = (pid, state, proposed) => {
 
 // status: standard | approved | pending | rejected | unverified
 export function questStatus(a, state) {
+  if (a.private) return { status: 'private', xp: a.xp };
   if (!a.proposalId && DEFAULT_XP[a.id] === a.xp) return { status: 'standard', xp: a.xp };
   return fromDecision(a.proposalId, state, a.xp);
 }
 
 export function logStatus(l, state, actionsById) {
+  if (l.private) return { status: 'private', xp: l.xp };
   if (!l.proposalId && DEFAULT_XP[l.actionId] === l.xp) return { status: 'standard', xp: l.xp };
   const pid = l.proposalId || (actionsById ? actionsById.get(l.actionId) : state.actions.find((a) => a.id === l.actionId))?.proposalId;
   return fromDecision(pid, state, l.xp);
+}
+
+// Group totals and exported wheels use the same visibility boundary.
+export function sharedProgress(state) {
+  return { ...state, actions: state.actions.filter((a) => !a.private), logs: state.logs.filter((l) => !l.private) };
 }
 
 export function computeSheet(state, now = new Date()) {

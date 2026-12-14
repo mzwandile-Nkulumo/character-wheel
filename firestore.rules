@@ -26,7 +26,9 @@ service cloud.firestore {
         && request.resource.data.m is string && request.resource.data.m.size() < 900000;
       match /logs/{logId} {
         allow read, delete: if owner(uid);
-        allow write: if owner(uid) && request.resource.data.keys().hasOnly(['d', 'del', 'at', 'su'])
+        allow write: if owner(uid) && request.resource.data.keys().hasOnly(['d', 'personal', 'del', 'at', 'su'])
+          && (!('personal' in request.resource.data) || (request.resource.data.del == true
+            && !('d' in request.resource.data) && str(request.resource.data.personal, 3999)))
           && (!('d' in request.resource.data) || (request.resource.data.d is string && request.resource.data.d.size() < 4000));
       }
     }
@@ -65,6 +67,24 @@ service cloud.firestore {
           && int(request.resource.data.xp, 1, 100) && request.resource.data.t is int;
         allow delete: if isMember(gid) && resource.data.uid == me();
         allow update: if false;
+      }
+
+      // Activity must accompany the matching proposal creation or a change to the actor's vote.
+      match /activity/{eventId} {
+        allow read: if isMember(gid);
+        function matchesChange(d) {
+          let proposal = /databases/$(db)/documents/groups/$(gid)/proposals/$(d.pid);
+          let after = getAfter(proposal).data;
+          return d.name == after.name && (
+            (d.kind == 'proposal' && !exists(proposal) && after.by == me())
+            || (d.kind == 'vote' && exists(proposal) && me() in after.votes
+              && after.votes[me()] != get(proposal).data.votes.get(me(), null))
+          );
+        }
+        allow create: if isMember(gid)
+          && request.resource.data.keys().hasOnly(['kind', 'actor', 'pid', 'name', 'at'])
+          && request.resource.data.at == request.time && request.resource.data.actor == me()
+          && str(request.resource.data.pid, 60) && matchesChange(request.resource.data);
       }
 
       match /proposals/{pid} {

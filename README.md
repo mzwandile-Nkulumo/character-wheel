@@ -10,8 +10,8 @@ Your Life OS character sheet as an installable app. Log quests, earn XP, level u
 | Tab | What it does |
 |---|---|
 | **Sheet** | Level, rank, class and streak, the character wheel (radar), stat bars per area, a 20-week habit heatmap, and a weekly 1–10 check-in drawn as a dashed overlay |
-| **Quests** | Today's daily-habit checklist (feeds the streak), one-tap quests per area, custom quests, and a log book with private notes and undo |
-| **Group** | Create or join a group by invite link. See every member's wheel, quests and last 30 days of entries live. The **Council** is where custom quests get voted on |
+| **Quests** | Today's daily-habit checklist (feeds the streak), quests per area with a visibility choice, custom quests, and a log book with private notes and undo |
+| **Group** | Create or join a group by invite link. See each member's shared wheel, shared quests and recent shared entries. The **Council** is where custom quests get voted on |
 | **Me** | Profile, accent colour, **account** (sync between devices), categories and their quests, backup export/import, theme, install |
 
 The rules come from the vault's `90 System/Scripts/character/view.js`:
@@ -23,7 +23,7 @@ The rules come from the vault's `90 System/Scripts/character/view.js`:
 
 ## Groups and the council
 - Standard quests (the defaults at their default XP) count straight away.
-- A **new quest**, an **XP change** or a **one-off custom entry** is a proposal. It earns 0 XP (shown as "+X pending") until the group decides.
+- A **new shared quest**, an **XP change** or a **one-off custom entry** is a proposal. It earns 0 XP (shown as "+X pending") until the group decides.
 - Majority of the whole group decides, and the proposer counts as a yes. Alone in a group, a proposal waits for someone to join.
 - The agreed XP is the **median** of the proposer's XP and every approver's suggested XP. A rejected quest's entries are void.
 - Voters are fixed when the proposal is made. If someone leaves without voting they stop counting, and votes already cast stand.
@@ -32,7 +32,7 @@ The rules come from the vault's `90 System/Scripts/character/view.js`:
 ## Privacy model
 | Who | Sees |
 |---|---|
-| Your group | Name, motto, accent colour, wheel and levels, quest list and status, entries from the last 30 days (name, area, XP, date). **Never notes or your portrait.** |
+| Your group | Name, motto, accent colour, wheel and levels from shared XP, shared quests and their status, shared entries from the last 30 days (name, area, XP, date). **Only me** entries, notes and portraits stay private. |
 | Your other devices (account) | Everything, including private notes |
 | Anyone else | Nothing. A group can only be read by its members, and joining needs the invite secret |
 
@@ -41,8 +41,16 @@ With an account, your data is stored under `users/<your id>` in the Firebase pro
 
 ## Accounts (sync between devices)
 Me → Account → **Create account** (email + password). This upgrades your current identity, so your group membership and votes stay.
-On another device, choose **I already have an account** (or Me → Account → Sign in). If that device already has entries, you choose to add them to your account or discard them.
+On another device, choose **Sign in** (or Me → Account → Sign in). If that device already has entries, you choose to add them to your account or discard them.
 Changes sync live in both directions and work offline (they sync when you're back online). **Sign out** erases this device's copy; the account keeps everything. **Forgot password?** sends a reset email.
+
+## Reminders and notifications
+
+Choose a daily time on Sheet or Quests, or open **Me ? Daily reminder** later. Import the generated calendar event and enable its alert. The event repeats at local time while LifeForge is closed. Change its time or remove the series in your calendar.
+
+**Group ? Notifications** keeps recent proposals and votes from other members. The Group badge shows unread activity, or outstanding votes once notifications have been read. Read status is saved per device and group.
+
+Choose **Only me** when logging an entry or adding a reusable quest. It earns personal XP immediately. The group wheel, image card, quest list, feed, and council exclude that progress. Signed-in users can still access it on their own devices.
 
 ## Turn on Groups and Accounts (one-time)
 The app works solo with no setup. Groups and accounts need a free Firebase project (the Spark plan is enough):

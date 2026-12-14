@@ -72,7 +72,7 @@ export async function leaveGroup(id) {
 }
 
 // Live listeners. Logs: the last 30 days, which is what the group feed shows.
-export async function watchGroup(id, { onGroup, onMembers, onProposals, onLogs, onError }) {
+export async function watchGroup(id, { onGroup, onMembers, onProposals, onLogs, onActivity, onError }) {
   const { db, F } = await connect();
   const since = Date.now() - 30 * 864e5;
   const col = (n) => F.collection(db, 'groups', id, n);
@@ -81,6 +81,9 @@ export async function watchGroup(id, { onGroup, onMembers, onProposals, onLogs, 
     F.onSnapshot(F.doc(db, 'groups', id), (s) => onGroup(s.data() || null), onError),
     F.onSnapshot(col('members'), (s) => onMembers(all(s)), onError),
     F.onSnapshot(F.query(col('proposals'), F.orderBy('createdAt', 'desc'), F.limit(300)), (s) => onProposals(all(s)), onError),
+    F.onSnapshot(F.query(col('activity'), F.orderBy('at', 'desc'), F.limit(60)), (snapshot) => {
+      onActivity(all(snapshot));
+    }, onError),
     F.onSnapshot(F.query(col('logs'), F.where('t', '>=', since), F.orderBy('t', 'desc'), F.limit(400)), (s) => onLogs(all(s)), onError),
   ];
   return () => uns.forEach((u) => u());
@@ -95,6 +98,7 @@ export async function publishMember(id, data) {
 }
 
 export async function pushLog(id, l) {
+  if (l.private) return;
   const { db, F, uid } = await connect();
   return quiet(F.setDoc(F.doc(db, 'groups', id, 'logs', l.id), {
     uid, actionId: l.actionId, catId: l.catId, catName: l.catName, name: l.name, xp: l.xp, date: l.date, t: l.t,
@@ -109,12 +113,18 @@ export async function removeLog(id, logId) {
 
 export async function propose(id, pid, p) {
   const { db, F, uid } = await connect();
-  return F.setDoc(F.doc(db, 'groups', id, 'proposals', pid), { ...p, by: uid, votes: {}, createdAt: p.createdAt || Date.now() });
+  const batch = F.writeBatch(db);
+  batch.set(F.doc(db, 'groups', id, 'proposals', pid), { ...p, by: uid, votes: {}, createdAt: p.createdAt || Date.now() });
+  batch.set(F.doc(F.collection(db, 'groups', id, 'activity')), { kind: 'proposal', actor: uid, pid, name: p.name, at: F.serverTimestamp() });
+  return batch.commit();
 }
 
-export async function vote(id, pid, ok, xp) {
+export async function vote(id, pid, name, ok, xp) {
   const { db, F, uid } = await connect();
-  return F.updateDoc(F.doc(db, 'groups', id, 'proposals', pid), { [`votes.${uid}`]: { ok, xp } });
+  const batch = F.writeBatch(db);
+  batch.update(F.doc(db, 'groups', id, 'proposals', pid), { [`votes.${uid}`]: { ok, xp } });
+  batch.set(F.doc(F.collection(db, 'groups', id, 'activity')), { kind: 'vote', actor: uid, pid, name, at: F.serverTimestamp() });
+  return batch.commit();
 }
 
 export async function setVoters(id, pid, voters) {
@@ -203,8 +213,8 @@ export async function pullAccount(uid) {
     const x = d.data();
     lastSu = Math.max(lastSu, toMs(x.su));
     ats[d.id] = x.at || 0;
-    if (x.del) continue;
-    try { logs.push(JSON.parse(x.d)); } catch { /* skip corrupt entry */ }
+    if (x.del && !x.personal) continue;
+    try { logs.push(JSON.parse(x.personal || x.d)); } catch { /* skip corrupt entry */ }
   }
   const md = m.data();
   return { meta: md?.m || null, metaAt: md?.at || 0, logs, ats, lastSu: Math.max(lastSu, toMs(md?.su)) };
@@ -217,8 +227,12 @@ export async function pushMeta(uid, m, at) {
 
 export async function pushLogs(uid, upserts, deletes, at = Date.now()) {
   const { db, F } = await connect();
+  // Old clients see a tombstone. Only privacy-aware clients decode the owner-only payload.
   const ops = [
-    ...upserts.map((l) => [l.id, { d: JSON.stringify(l), at, su: F.serverTimestamp() }]),
+    ...upserts.map((l) => {
+      const payload = l.private ? { personal: JSON.stringify(l), del: true } : { d: JSON.stringify(l) };
+      return [l.id, { ...payload, at, su: F.serverTimestamp() }];
+    }),
     ...deletes.map((id) => [id, { del: true, at, su: F.serverTimestamp() }]),
   ];
   for (let i = 0; i < ops.length; i += 400) {
@@ -236,7 +250,7 @@ export async function watchAccount(uid, sinceMs, { onMeta, onLogs, onError }) {
     F.onSnapshot(F.doc(db, 'users', uid), (s) => { if (!s.metadata.hasPendingWrites && s.exists()) onMeta(s.data()); }, onError),
     F.onSnapshot(q, (s) => {
       const ch = s.docChanges().filter((c) => c.type !== 'removed' && !c.doc.metadata.hasPendingWrites)
-        .map((c) => { const x = c.doc.data(); return { id: c.doc.id, d: x.d, del: !!x.del, at: x.at || 0, suMs: toMs(x.su) }; });
+        .map((c) => { const x = c.doc.data(); return { id: c.doc.id, d: x.personal || x.d, del: !!x.del && !x.personal, at: x.at || 0, suMs: toMs(x.su) }; });
       if (ch.length) onLogs(ch);
     }, onError),
   ];

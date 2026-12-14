@@ -4,8 +4,22 @@ import { normalize } from './store.js';
 // Everything except the entries (synced one document per entry) and device-only account info.
 export const metaOf = (st) => {
   const { logs, account, ...m } = st; // eslint-disable-line no-unused-vars
-  return m;
+  return { ...m, actions: m.actions.filter((a) => !a.private) };
 };
+
+// Private quests sync independently of legacy metadata. The prefix cannot occur in generated IDs.
+export const PRIVATE_QUEST = '~quest.';
+export const accountItems = (st) => [
+  ...st.logs, ...st.actions.filter((a) => a.private).map((a) => ({ ...a, id: PRIVATE_QUEST + a.id })),
+];
+export function unpackAccount(items) {
+  const actions = [], logs = [];
+  for (const item of items) {
+    if (item.private && item.id.startsWith(PRIVATE_QUEST)) actions.push({ ...item, id: item.id.slice(PRIVATE_QUEST.length) });
+    else logs.push(item);
+  }
+  return { actions, logs };
+}
 
 // FNV-1a: cheap change detection, not security.
 export function hash(str) {

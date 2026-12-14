@@ -1,7 +1,7 @@
 import { SPARE_COLORS } from './defaults.js';
 import { load, persist, normalize, uid } from './store.js';
 import {
-  computeSheet, dateKey, weekKey, addDays, dailyCounts, latestReview, niceMax,
+  computeSheet, sharedProgress, dateKey, weekKey, addDays, dailyCounts, latestReview, niceMax,
   buildShare, sanitizeShare, extractCode, rankFor,
   ACCENT_PRESETS, DEFAULT_ACCENT, onAccent, mixHex, isHex,
   DEFAULT_XP, decideProposal, questStatus, logStatus,
@@ -9,9 +9,10 @@ import {
 import { wheelSVG, esc } from './wheel.js';
 import { cardPNG } from './card.js';
 import * as sync from './sync.js';
-import { metaOf, hash, mergeStates } from './merge.js';
+import { validTime, reminderCalendar } from './reminders.js';
+import { metaOf, hash, mergeStates, accountItems, unpackAccount, PRIVATE_QUEST } from './merge.js';
 
-const VERSION = '2.4.1';
+const VERSION = '2.5.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -28,7 +29,8 @@ let updateAccepted = false;
 let pendingInvite = null;
 
 // Live group data (Firestore keeps its own offline cache, so this is rebuilt on start).
-const remote = { members: [], proposals: [], logs: [], membersLoaded: false, status: 'off' };
+const remote = { members: [], proposals: [], logs: [], activity: [], membersLoaded: false, status: 'off' };
+let groupGeneration = 0;
 let unwatch = null, pubTimer = null, flushing = false, kickedOut = false;
 
 // ---------- small helpers ----------
@@ -47,6 +49,7 @@ const memberIds = () => new Set(remote.members.map((m) => m.id));
 
 // status pill: standard quests need none
 const PILL = {
+  private: '<span class="pill">Only me</span>',
   approved: '<span class="pill ok" title="Agreed by your group">✓ agreed</span>',
   pending: '<span class="pill wait" title="Waiting for your group to vote">vote</span>',
   unverified: '<span class="pill wait" title="Needs a group to approve it">vote</span>',
@@ -67,9 +70,20 @@ function commit() {
 // users/{uid} holds everything but the entries; users/{uid}/logs holds one doc per entry
 // (notes included: this is the owner's private space, never the group's).
 // The "book" remembers what this device last sent/received, so only changes travel.
-const SYNC_KEY = 'character-wheel.sync';
+const SYNC_KEY = 'character-wheel.sync.v25';
 const acct = { status: 'off', unwatch: null, timer: null, stale: false, orphans: {}, book: null };
-try { const b = JSON.parse(localStorage.getItem(SYNC_KEY)); if (b && b.uid && b.logs) acct.book = b; } catch { /* none yet */ }
+try {
+  const current = localStorage.getItem(SYNC_KEY);
+  const b = JSON.parse(current || localStorage.getItem('character-wheel.sync'));
+  if (b?.uid && b.logs) {
+    if (!current) {
+      // A legacy device may have recorded private items as deletions. Read those records afresh.
+      b.lastSu = 0;
+      for (const [id, entry] of Object.entries(b.logs)) if (entry[0] === null) delete b.logs[id];
+    }
+    acct.book = b;
+  }
+} catch { /* none yet */ }
 const saveBook = () => { try { localStorage.setItem(SYNC_KEY, JSON.stringify(acct.book)); } catch { /* storage full */ } };
 const newBook = (u) => ({ uid: u, lastSu: 0, metaAt: 0, metaH: '', logs: {} });
 const syncing = () => !!(state.account && acct.book && !acct.stale);
@@ -86,7 +100,7 @@ function pushAccount() {
   const m = JSON.stringify(metaOf(state)), mh = hash(m);
   if (mh !== b.metaH) { sync.pushMeta(b.uid, m, at); b.metaH = mh; b.metaAt = at; }
   const ups = [], seen = new Set();
-  for (const l of state.logs) {
+  for (const l of accountItems(state)) {
     seen.add(l.id);
     const h = hash(JSON.stringify(l));
     if (b.logs[l.id]?.[0] !== h) { ups.push(l); b.logs[l.id] = [h, at]; }
@@ -99,7 +113,7 @@ function pushAccount() {
 }
 
 function rehash(ids) {
-  for (const l of state.logs) if (ids.has(l.id) && acct.book.logs[l.id]) acct.book.logs[l.id][0] = hash(JSON.stringify(l));
+  for (const l of accountItems(state)) if (ids.has(l.id) && acct.book.logs[l.id]) acct.book.logs[l.id][0] = hash(JSON.stringify(l));
 }
 
 function applyRemoteMeta(d) {
@@ -109,8 +123,10 @@ function applyRemoteMeta(d) {
   try { m = JSON.parse(d.m); } catch { return; }
   const prevGroup = state.group?.id;
   const orphanIds = new Set(Object.keys(acct.orphans));
-  state = normalize({ ...m, logs: [...state.logs, ...Object.values(acct.orphans)], account: state.account });
-  for (const l of state.logs) delete acct.orphans[l.id];
+  const recovered = unpackAccount(Object.values(acct.orphans));
+  state = normalize({ ...m, actions: [...(m.actions || []), ...state.actions.filter((a) => a.private), ...recovered.actions],
+    logs: [...state.logs, ...recovered.logs], account: state.account });
+  for (const l of accountItems(state)) delete acct.orphans[l.id];
   rehash(orphanIds);
   b.metaAt = d.at;
   b.metaH = hash(JSON.stringify(metaOf(state)));
@@ -128,23 +144,27 @@ function applyRemoteLogs(changes) {
   for (const c of changes) {
     b.lastSu = Math.max(b.lastSu, c.suMs || 0);
     if (c.at <= (b.logs[c.id]?.[1] ?? -1)) continue; // my own write coming back, or older than what I have
-    const i = state.logs.findIndex((l) => l.id === c.id);
+    const isQuest = c.id.startsWith(PRIVATE_QUEST);
+    const items = isQuest ? state.actions : state.logs;
+    const id = isQuest ? c.id.slice(PRIVATE_QUEST.length) : c.id;
+    const i = items.findIndex((l) => l.id === id);
     if (c.del) {
-      if (i >= 0) { state.logs.splice(i, 1); removed = true; }
+      if (i >= 0) { items.splice(i, 1); removed = true; }
       delete acct.orphans[c.id];
       b.logs[c.id] = [null, c.at];
     } else {
       let l;
       try { l = JSON.parse(c.d); } catch { continue; }
-      if (i >= 0) state.logs[i] = l; else state.logs.push(l);
+      l.id = id;
+      if (i >= 0) items[i] = l; else items.push(l);
       b.logs[c.id] = ['', c.at];
       touched.add(c.id);
     }
   }
   if (touched.size || removed) {
-    const want = state.logs.filter((l) => touched.has(l.id));
+    const want = accountItems(state).filter((l) => touched.has(l.id));
     state = normalize(state);
-    const kept = new Set(state.logs.map((l) => l.id));
+    const kept = new Set(accountItems(state).map((l) => l.id));
     for (const l of want) if (!kept.has(l.id)) acct.orphans[l.id] = l; // its area hasn't arrived yet
     rehash(touched);
     persist(state);
@@ -167,7 +187,9 @@ async function startAccount() {
   acct.status = 'connecting';
   try {
     const u = await sync.authUser();
-    if (!u || u.anon) { acct.stale = true; acct.status = 'off'; refresh(); return; }
+    if (!u || u.anon || u.email?.toLowerCase() !== state.account.email.toLowerCase()) {
+      acct.stale = true; acct.status = 'off'; stopGroup(); refresh(); return;
+    }
     acct.stale = false;
     if (acct.book?.uid !== u.uid) { acct.book = newBook(u.uid); saveBook(); }
     acct.unwatch = await sync.watchAccount(u.uid, acct.book.lastSu, {
@@ -208,21 +230,20 @@ function openAccount(mode = 'create', email = state.account?.email || '') {
   const choice = signin && n ? `<fieldset class="choice"><legend class="small">This device already has ${n} entr${n === 1 ? 'y' : 'ies'}</legend>
       <label class="row gap"><input type="radio" name="mode" value="merge" checked> Add them to my account</label>
       <label class="row gap"><input type="radio" name="mode" value="replace"> Discard them and use my account's data</label></fieldset>` : '';
-  openModal(`<form id="acct" class="form">
-    <div class="eyebrow">// ACCOUNT</div>
-    <h2>${signin ? 'Sign in' : 'Create an account'}</h2>
-    <p class="muted small">${signin ? 'Bring your character to this device. It stays in sync with your other devices from now on.'
-      : 'Keep your character in sync across your phone, laptop and tablet. Your group, votes and history come with you.'}</p>
-    <label>Email<input name="email" type="email" required maxlength="120" autocomplete="email" value="${esc(email)}"></label>
+  const needsName = !signin && !state.profile.onboarded;
+  openModal(`<form id="acct" class="form auth-form">
+    <div class="auth-brand"><img src="icons/icon.svg" alt="" width="32" height="32">LifeForge</div>
+    <h2>${signin ? 'Sign in' : 'Create your account'}</h2>
+    <p class="muted small">${signin ? 'Pick up where you left off.' : 'Keep your character in sync across devices.'}</p>
+    ${needsName ? '<label>Character name<input name="pname" autocomplete="nickname" maxlength="40" required></label>' : ''}
+    <label>Email<input name="email" type="email" required maxlength="120" autocomplete="email" autocapitalize="none" value="${esc(email)}"></label>
     <label>Password<input name="pw" type="password" required minlength="6" autocomplete="${signin ? 'current-password' : 'new-password'}"></label>
+    ${signin ? '<button type="button" class="auth-link" data-act="pw-reset">Forgot password?</button>' : ''}
     ${choice}
     <p class="err small" role="alert" hidden></p>
     <button class="btn primary wide">${signin ? 'Sign in' : 'Create account'}</button>
-    <div class="row between wrap">
-      <button type="button" class="btn ghost sm" data-act="account" data-mode="${signin ? 'create' : 'signin'}">${signin ? 'New here? Create an account' : 'I already have an account'}</button>
-      ${signin ? '<button type="button" class="btn ghost sm" data-act="pw-reset">Forgot password?</button>' : ''}
-    </div>
-    <p class="faint small">Your data is stored privately under your account in this app's Firebase project. Your group never sees your notes.</p>
+    <button type="button" class="btn ghost wide" data-act="account" data-mode="${signin ? 'create' : 'signin'}">${signin ? 'Create an account' : 'Back to sign in'}</button>
+    ${state.profile.onboarded ? '<button type="button" class="auth-link" data-act="close">Cancel</button>' : '<button type="button" class="auth-link" data-act="guest">Continue as guest</button>'}
   </form>`);
   const f = $('#acct');
   f.onsubmit = async (e) => {
@@ -232,7 +253,11 @@ function openAccount(mode = 'create', email = state.account?.email || '') {
     const how = f.querySelector('input[name="mode"]:checked')?.value || 'replace';
     err.hidden = true; btn.disabled = true; btn.textContent = signin ? 'Signing in…' : 'Creating…';
     try {
-      if (signin) await signInAccount(em, pw, how); else await createAccount(em, pw);
+      if (signin) await signInAccount(em, pw, how); else {
+        const name = needsName ? f.elements.pname.value.trim() : undefined;
+        if (needsName && !name) { f.elements.pname.focus(); btn.disabled = false; btn.textContent = 'Create account'; return; }
+        await createAccount(em, pw, name);
+      }
     } catch (x) {
       console.warn('[account]', x.code || x.message);
       err.textContent = accountError(x); err.hidden = false;
@@ -241,21 +266,23 @@ function openAccount(mode = 'create', email = state.account?.email || '') {
   };
 }
 
-async function createAccount(email, pw) {
+async function createAccount(email, pw, name) {
   const u = await sync.createAccount(email, pw);
+  if (name) { state.profile.name = name; state.profile.onboarded = true; }
   state.account = { email: u.email || email };
   acct.book = newBook(u.uid); acct.stale = false;
   persist(state); saveBook();
   await startAccount();
   pushAccount();
   closeModal(); render();
-  toast('Account created. Sign in with it on your other devices.');
+  toast('Account created.');
+  resumeInvite();
 }
 
 async function signInAccount(email, pw, how) {
   await sync.verifyCredentials(email, pw); // fail fast, before touching anything on this device
   // This device's anonymous identity is about to be replaced: leave its group as that identity.
-  if (state.group) await sync.leaveGroup(state.group.id).catch(() => {});
+  if (state.group && !state.account) await sync.leaveGroup(state.group.id).catch(() => {});
   stopGroup(); stopAccount();
   state.group = null;
   await sync.flushWrites(5000);
@@ -263,7 +290,9 @@ async function signInAccount(email, pw, how) {
   const r = await sync.pullAccount(u.uid);
   let meta = null;
   try { meta = r.meta ? JSON.parse(r.meta) : null; } catch { /* corrupt: treat as empty */ }
-  state = how === 'merge' || !meta ? mergeStates(state, meta, r.logs) : normalize({ ...meta, logs: r.logs });
+  const items = unpackAccount(r.logs);
+  if (items.actions.length) meta = { ...meta, actions: [...(meta?.actions || []), ...items.actions] };
+  state = how === 'merge' || !meta ? mergeStates(state, meta, items.logs) : normalize({ ...meta, logs: items.logs });
   state.account = { email: u.email || email };
   const b = newBook(u.uid);
   b.lastSu = r.lastSu; b.metaAt = r.metaAt;
@@ -275,10 +304,9 @@ async function signInAccount(email, pw, how) {
   await startAccount();
   pushAccount();
   if (state.group) startGroup();
-if (state.account) startAccount();
-window.addEventListener('online', () => scheduleAccountPush(0));
   closeModal(); tab = 'sheet'; render();
-  if (!state.profile.onboarded) onboarding();
+  if (!state.profile.onboarded) guestCharacter();
+  else resumeInvite();
   toast(`Signed in. Welcome back${state.profile.name ? `, ${state.profile.name}` : ''}.`);
 }
 
@@ -288,7 +316,7 @@ async function signOutAccount(ask = true) {
   if (!(await sync.flushWrites(8000)) && !confirm("Some changes haven't reached your account yet (you look offline). Sign out anyway and lose them?")) return false;
   stopAccount(); stopGroup();
   await sync.signOutAccount().catch((e) => console.warn('[account]', e.message));
-  try { localStorage.removeItem(SYNC_KEY); } catch { /* blocked */ }
+  try { localStorage.removeItem(SYNC_KEY); localStorage.removeItem('character-wheel.sync'); } catch { /* blocked */ }
   acct.book = null;
   state = normalize({});
   persist(state);
@@ -296,10 +324,34 @@ async function signOutAccount(ask = true) {
   return true;
 }
 
-async function forgotPassword() {
-  const em = $('#acct')?.elements.namedItem('email').value.trim();
-  if (!em) { toast('Type your email first'); return; }
-  try { await sync.resetPassword(em); toast('If that email has an account, a reset link is on its way.'); } catch (e) { toast(accountError(e)); }
+function forgotPassword() {
+  const email = $('#acct')?.elements.email.value.trim() || '';
+  openModal(`<form id="reset-password" class="form auth-form">
+    <div class="auth-brand"><img src="icons/icon.svg" alt="" width="32" height="32">LifeForge</div>
+    <h2>Reset your password</h2>
+    <p class="muted small">Enter your account email to request a reset link.</p>
+    <label>Email<input type="email" name="email" value="${esc(email)}" autocomplete="email" autocapitalize="none" maxlength="120" required></label>
+    <p class="small" role="status" hidden></p>
+    <button class="btn primary wide">Send reset link</button>
+    <button type="button" class="auth-link" data-act="account" data-mode="signin">Back to sign in</button>
+  </form>`);
+  const form = $('#reset-password');
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const button = form.querySelector('.primary'), status = form.querySelector('[role=status]');
+    button.disabled = true;
+    status.hidden = false; status.textContent = 'Sending?';
+    try {
+      await sync.resetPassword(form.elements.email.value.trim());
+    } catch (error) {
+      if (error.code !== 'auth/user-not-found') {
+        status.textContent = accountError(error); button.disabled = false; return;
+      }
+    }
+    form.elements.email.readOnly = true;
+    button.hidden = true;
+    status.textContent = 'If this email has an account, check your inbox and spam folder for a reset link.';
+  };
 }
 
 function accountCard() {
@@ -309,7 +361,7 @@ function accountCard() {
     const st = { live: '<span class="pill ok">synced</span>', connecting: '<span class="pill wait">connecting</span>', offline: '<span class="pill wait">offline, will sync</span>' }[acct.status] || '';
     return `<section class="card" id="account-card"><div class="row between"><h2>Account</h2>${st}</div>
       <p class="small">Signed in as <b class="acct-email">${esc(a.email)}</b></p>
-      <p class="muted small">Your character, quests, check-ins and private notes sync to every device signed in to this account. Your group still only sees your wheel, quests and the last 30 days of entries, never your notes.</p>
+      <p class="muted small">Your character, quests, check-ins and private notes sync to every device signed in to this account. Your group sees a wheel calculated from shared entries. Notes and Only me entries stay private.</p>
       <button class="btn ghost" data-act="sign-out">Sign out on this device</button></section>`;
   }
   if (a) {
@@ -338,6 +390,9 @@ function toast(msg, action) {
 function openModal(html, { refresh = null } = {}) {
   modalRefresh = refresh;
   modalBody.innerHTML = html;
+  const title = modalBody.querySelector('h2');
+  if (title) { title.id = 'modal-title'; dialog.setAttribute('aria-labelledby', title.id); }
+  else dialog.removeAttribute('aria-labelledby');
   if (!dialog.open) dialog.showModal();
 }
 function closeModal() { modalRefresh = null; if (dialog.open) dialog.close(); }
@@ -418,13 +473,15 @@ function reconcile() {
 }
 
 // ---------- group sync ----------
-function memberPayload(S = sheet()) {
+function memberPayload() {
+  const shared = sharedProgress(state);
+  const S = computeSheet(shared);
   const r2 = (n) => Math.round(n * 100) / 100;
   return {
     name: (state.profile.name || 'Player').slice(0, 40), motto: (state.profile.motto || '').slice(0, 80), accent: state.settings.accent,
     sheet: { l: S.overall.level, f: r2(S.overall.frac), x: S.totalXP, p: S.pendingXP, s: S.streak, k: S.className, r: S.rank },
     cats: S.cats.map((c) => ({ n: c.name, c: c.color, i: c.icon || '', v: r2(c.value), x: c.xp })),
-    quests: state.actions.slice(0, 200).map((a) => {
+    quests: shared.actions.slice(0, 200).map((a) => {
       const q = questStatus(a, state);
       return { id: a.id, n: a.name, c: catOf(a.catId)?.name || '', x: q.status === 'approved' ? q.xp : a.xp, d: a.daily, st: q.status };
     }),
@@ -432,7 +489,7 @@ function memberPayload(S = sheet()) {
 }
 
 function schedulePublish(ms = 1500) {
-  if (!state.group || !sync.configured() || kickedOut) return;
+  if (!state.group || !sync.configured() || kickedOut || (state.account && (!syncing() || acct.book.uid !== myUid()))) return;
   clearTimeout(pubTimer);
   pubTimer = setTimeout(() => { if (state.group) sync.publishMember(state.group.id, memberPayload()); }, ms);
 }
@@ -441,13 +498,14 @@ const remoteLog = (l) => ({ ...l, catName: (catOf(l.catId)?.name || 'Area').slic
 
 function pushRecentLogs() {
   const since = Date.now() - 30 * 864e5;
-  for (const l of state.logs) if (l.t >= since) sync.pushLog(state.group.id, remoteLog(l));
+  for (const l of state.logs) if (!l.private && l.t >= since) sync.pushLog(state.group.id, remoteLog(l));
 }
 
 function stopGroup() {
+  groupGeneration++;
   unwatch?.();
   unwatch = null;
-  Object.assign(remote, { members: [], proposals: [], logs: [], membersLoaded: false, status: 'off' });
+  Object.assign(remote, { members: [], proposals: [], logs: [], activity: [], membersLoaded: false, status: 'off' });
 }
 
 async function startGroup() {
@@ -456,12 +514,29 @@ async function startGroup() {
   kickedOut = false;
   remote.status = 'connecting';
   const gid = state.group.id;
+  const generation = groupGeneration;
+  let receivedActivity = false;
   try {
-    unwatch = await sync.watchGroup(gid, {
+    if (state.account) {
+      const user = await sync.authUser();
+      if (generation !== groupGeneration || user?.anon || user?.email?.toLowerCase() !== state.account.email.toLowerCase()) return;
+    }
+    const unsubscribe = await sync.watchGroup(gid, {
       onGroup: (g) => { if (g?.name && state.group && g.name !== state.group.name) { state.group.name = g.name; save(); } refresh(); },
       onMembers: (ms) => {
         remote.members = ms; remote.membersLoaded = true; remote.status = 'live';
         reconcile(); flushOutbox(); refresh();
+      },
+      onActivity: (events) => {
+        if (generation !== groupGeneration) return;
+        const previous = new Set(remote.activity.map((x) => x.id));
+        remote.activity = events.filter((x) => x.actor !== myUid());
+        const newest = remote.activity[0];
+        if (receivedActivity && newest && !previous.has(newest.id) && tab !== 'group') {
+          toast(activityText(newest), { label: 'Group', fn: () => { tab = 'group'; render(); } });
+        }
+        receivedActivity = true;
+        refresh();
       },
       onProposals: (ps) => { remote.proposals = ps; reconcile(); refresh(); },
       onLogs: (ls) => { remote.logs = ls; refresh(); },
@@ -470,6 +545,8 @@ async function startGroup() {
         else { remote.status = 'offline'; refresh(); }
       },
     });
+    if (generation !== groupGeneration) { unsubscribe(); return; }
+    unwatch = unsubscribe;
     schedulePublish(0);
   } catch (e) {
     remote.status = 'offline';
@@ -563,7 +640,7 @@ function openInvite(inv) {
   if (!state.profile.onboarded) { pendingInvite = inv; onboarding(); return; }
   if (state.group?.id === inv.gid) { tab = 'group'; render(); toast(`You're already in ${state.group.name}`); return; }
   openModal(`<div class="mhead"><div><div class="eyebrow">// GROUP INVITE</div><h2>Join this group?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
-    <p class="muted">Members will see your <b>wheel, levels, quest list</b> and your <b>quest log from the last 30 days</b>. Your notes stay private on this phone.</p>
+    <p class="muted">Members will see your <b>wheel, levels, quest list</b> and your <b>quest log from the last 30 days</b>. Only shared quests and entries appear here. Notes and Only me entries stay private.</p>
     <p class="muted small">New quests and XP changes need the group's approval. Once a majority agrees, a quest earns XP.</p>
     ${state.group ? `<p class="warn small">You'll leave ${esc(state.group.name)} (one group at a time).</p>` : ''}
     <div class="row gap end mt"><button class="btn ghost" data-act="close">Not now</button><button class="btn primary" id="join-go">Join group</button></div>`);
@@ -582,7 +659,7 @@ function addLog(entry) {
   state.logs.push(log);
   if (state.logs.length === 1) navigator.storage?.persist?.();
   commit();
-  if (state.group) sync.pushLog(state.group.id, remoteLog(log));
+  if (state.group && !acct.stale && !log.private) sync.pushLog(state.group.id, remoteLog(log));
   flushOutbox();
   const after = sheet();
   const undo = { label: 'Undo', fn: () => removeLog(log.id, true) };
@@ -593,16 +670,27 @@ function addLog(entry) {
   else if (ca && cb && ca.level > cb.level) { vibrate([30, 40, 30]); toast(`${ca.icon} ${ca.name} reached Lv ${ca.level}!`, undo); }
   else { vibrate(15); toast(`+${st.xp} XP · ${log.name}`, undo); }
 }
-function logAction(id, note = '') {
+function logAction(id, visibility) {
   const a = state.actions.find((x) => x.id === id);
   if (!a) return;
-  if (questStatus(a, state).status === 'rejected') { toast('Your group rejected this quest. Edit its XP to propose it again.'); return; }
-  addLog({ actionId: a.id, catId: a.catId, name: a.name, xp: a.xp, note });
+  if (!a.private && !visibility) {
+    openModal(`<div class="form"><h2>Log ${esc(a.name)}</h2>
+      <p class="muted small">Who can see this entry?</p>
+      <button class="btn primary wide" data-act="log" data-id="${esc(id)}" data-visibility="group">Share with group</button>
+      <button class="btn ghost wide" data-act="log" data-id="${esc(id)}" data-visibility="private">Only me</button>
+      <button class="btn ghost sm" data-act="close">Cancel</button></div>`);
+    return;
+  }
+  const personal = a.private || visibility === 'private';
+  if (!personal && questStatus(a, state).status === 'rejected') { toast('Your group rejected this quest. Edit its XP to propose it again.'); return; }
+  closeModal();
+  addLog({ actionId: a.id, catId: a.catId, name: a.name, xp: a.xp, ...(personal ? { private: true } : {}) });
 }
 function removeLog(id, silent) {
+  const entry = state.logs.find((l) => l.id === id);
   state.logs = state.logs.filter((l) => l.id !== id);
   commit();
-  if (state.group) sync.removeLog(state.group.id, id);
+  if (state.group && entry && !entry.private) sync.removeLog(state.group.id, id);
   if (!silent) toast('Entry removed');
 }
 function levelUp(before, after) {
@@ -652,10 +740,16 @@ function render() {
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-current', b.dataset.tab === tab ? 'page' : 'false'));
   const votes = state.group ? remote.proposals.filter((p) => needsMyVote(p)).length : 0;
   const badge = $('.tabs .tbadge');
-  if (badge) { badge.textContent = votes || ''; badge.hidden = !votes; }
+  const unread = state.group ? unreadActivity().length : 0;
+  if (badge) {
+    badge.textContent = unread || votes || '';
+    badge.hidden = !votes && !unread;
+    badge.setAttribute('aria-label', `${unread} unread notifications, ${votes} awaiting your vote`);
+  }
   const views = { sheet: viewSheet, quests: viewQuests, group: viewGroup, me: viewMe };
   if (!views[tab]) tab = 'sheet';
-  view.innerHTML = movedBanner() + views[tab](S);
+  const prompt = state.profile.onboarded && !state.settings.reminderChoice && ['sheet', 'quests'].includes(tab);
+  view.innerHTML = movedBanner() + (prompt ? reminderPrompt() : '') + views[tab](S);
   if (dialog.open && modalRefresh) modalRefresh();
 }
 
@@ -724,12 +818,13 @@ function qbtn(a, c) {
   const q = questStatus(a, state);
   const xp = q.status === 'approved' ? q.xp : a.xp;
   const cls = q.status === 'pending' || q.status === 'unverified' ? 'pending' : q.status === 'rejected' ? 'rejected' : '';
-  return `<button class="qbtn ${cls}" data-act="log" data-id="${esc(a.id)}" style="--c:${c.color}" ${cls === 'rejected' ? 'aria-disabled="true"' : ''}
-    title="${cls === 'pending' ? 'Waiting for group approval' : cls === 'rejected' ? 'Rejected by your group' : ''}"><span>${esc(a.name)}</span><b>+${xp}${cls === 'pending' ? '?' : ''}</b></button>`;
+  return `<button class="qbtn ${cls}" data-act="log" data-id="${esc(a.id)}" style="--c:${c.color}"
+    title="${cls === 'pending' ? 'Waiting for group approval' : cls === 'rejected' ? 'Only personal entries can earn XP for this quest' : ''}"><span>${esc(a.name)}${a.private ? pill('private') : ''}</span><b>+${xp}${cls === 'pending' ? '?' : ''}</b></button>`;
 }
 
 function xpCell(l) {
   const st = logStatus(l, state);
+  if (st.status === 'private') return `<b class="accent">+${st.xp}</b>${pill(st.status)}`;
   if (st.status === 'standard' || st.status === 'approved') return `<b class="accent">+${st.xp}</b>${st.status === 'approved' ? pill('approved') : ''}`;
   if (st.status === 'rejected') return `<b class="faint strike">+${l.xp}</b>${pill('rejected')}`;
   return `<b class="muted">+${l.xp}?</b>${pill('pending')}`;
@@ -782,7 +877,10 @@ function viewQuests(S) {
 }
 
 // ----- group -----
-function myPayload(S = sheet()) { return buildShare(state, S, { includeRatings: state.settings.shareRatings }); }
+function myPayload() {
+  const shared = sharedProgress(state);
+  return buildShare(shared, computeSheet(shared), { includeRatings: state.settings.shareRatings });
+}
 
 // member doc -> card payload, validated like any untrusted input
 function memberAsCard(m) {
@@ -823,6 +921,7 @@ function remoteLogStatus(l) {
 
 function remoteXP(l) {
   const st = remoteLogStatus(l);
+  if (st.status === 'private') return `<b class="accent">+${st.xp}</b>${pill(st.status)}`;
   if (st.status === 'standard' || st.status === 'approved') return `<b class="accent">+${st.xp}</b>`;
   if (st.status === 'rejected') return `<b class="faint strike">+${l.xp}</b>${pill('rejected')}`;
   return `<b class="muted">+${l.xp}?</b>${pill('pending')}`;
@@ -851,7 +950,31 @@ function propRow(p, d) {
     ${p.by === me && d.status === 'pending' ? `<button class="btn ghost sm" data-act="withdraw" data-id="${esc(p.id)}">Withdraw</button>` : ''}</li>`;
 }
 
+const readKey = () => `lifeforge.read.${myUid()}.${state.group?.id}`;
+function readActivity() {
+  try { return new Set(JSON.parse(localStorage.getItem(readKey()) || '[]')); } catch { return new Set(); }
+}
+function unreadActivity() {
+  const seen = readActivity();
+  return remote.activity.filter((event) => !seen.has(event.id));
+}
+function activityText(event) {
+  return `${memberName(event.actor)} ${event.kind === 'proposal' ? 'proposed' : 'voted on'} ?${event.name}?`;
+}
+function activityCard() {
+  const seen = readActivity();
+  return `<section class="card"><div class="row between wrap"><h2>Notifications</h2>
+    ${unreadActivity().length ? '<button class="btn ghost sm" data-act="read-activity">Mark all read</button>' : ''}</div>
+    ${remote.activity.length ? `<details ${unreadActivity().length ? 'open' : ''}><summary class="small">Recent group activity (${remote.activity.length})</summary>
+      <ul class="plist">${remote.activity.map((event) => `<li class="prow"><div class="grow">${esc(activityText(event))}
+        ${seen.has(event.id) ? '' : '<span class="pill">New</span>'}</div><small>${agoMs(event.at?.toMillis() || Date.now())}</small></li>`).join('')}</ul></details>`
+      : '<p class="muted small">New proposals and votes from other members appear here.</p>'}</section>`;
+}
+
 function viewGroup() {
+  if (acct.stale && state.account) return `<section class="card"><h2>Sign in to your group</h2>
+    <p class="muted small">Your session has expired. Sign in again to view group activity.</p>
+    <button class="btn primary" data-act="account" data-mode="signin">Sign in</button></section>`;
   const shareCard = `<section class="card"><h2>Image card</h2><p class="muted small">A picture of your wheel and levels for anywhere, e.g. WhatsApp status.</p>
     <button class="btn ghost" data-act="share-image">Share image card</button></section>`;
   if (!sync.configured()) {
@@ -860,8 +983,8 @@ function viewGroup() {
   if (!state.group) {
     return `<section class="card">
       <h2>Your group</h2>
-      <p class="muted">A group is your party. Members see each other's <b>wheels, levels, quest lists</b> and <b>quest logs from the last 30 days</b>. Private notes are never shared with your group.</p>
-      <p class="muted small">The ${Object.keys(DEFAULT_XP).length} standard quests count straight away. Any new quest or XP change goes to the <b>council</b>: it earns XP once a majority of the group approves, at the XP the group agrees on.</p>
+      <p class="muted">A group is your party. Members see each other's <b>wheels, levels, quest lists</b> and <b>quest logs from the last 30 days</b>. Your group sees shared progress only. Notes and Only me entries stay private.</p>
+      <p class="muted small">The ${Object.keys(DEFAULT_XP).length} standard quests count straight away. A new shared quest or shared XP change goes to the <b>council</b>: it earns XP once a majority of the group approves, at the XP the group agrees on.</p>
       <form data-submit="create-group" class="mt"><label>Group name<input name="gname" maxlength="40" required placeholder="e.g. Night Owls" autocomplete="off"></label>
         <button class="btn primary mt">Create group</button></form>
     </section>
@@ -900,6 +1023,7 @@ function viewGroup() {
     ${waiting.length ? `<h3>Voting</h3><ul class="plist">${waiting.map(({ p, d }) => propRow(p, d)).join('')}</ul>` : ''}
     ${decided.length ? `<h3>Decided</h3><ul class="plist">${decided.map(({ p, d }) => propRow(p, d)).join('')}</ul>` : ''}
   </section>
+  ${activityCard()}
   <section class="card">
     <h2>Members</h2>
     <div class="party">${members.map(({ m, p }) => `<button class="pmember" data-act="open-member" data-id="${esc(m.id)}">${friendCard(p, { compact: true, note: m.id === me ? 'you' : `active ${agoMs(m.updatedAt || 0)}` })}</button>`).join('')
@@ -958,6 +1082,38 @@ async function copyText(text, msg = 'Link copied') {
 }
 
 // ----- me / settings -----
+function reminderPrompt() {
+  return `<section class="card"><h2>When would you like to log?</h2>
+    <p class="muted small">Add a daily reminder to your phone calendar.</p>
+    <div class="row gap wrap"><button class="btn primary sm" data-act="reminder">Choose a time</button>
+    <button class="btn ghost sm" data-act="skip-reminder">Skip</button></div></section>`;
+}
+
+function openReminder() {
+  const saved = state.settings.reminderChoice;
+  openModal(`<form id="reminder" class="form"><h2>Daily reminder</h2>
+    <label>Remind me at<input type="time" name="time" required value="${validTime(saved) ? saved : '20:00'}"></label>
+    <p class="muted small">Open the calendar file and save the daily event with its alert. To change or stop an imported reminder, edit the series in your calendar.</p>
+    <button class="btn primary wide">Add to calendar</button>
+    <button type="button" class="btn ghost wide" data-act="close">Close</button>
+    <p class="small" role="status" hidden></p></form>`);
+  const form = $('#reminder');
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const time = form.elements.time.value;
+    if (!validTime(time)) return;
+    const file = new File([reminderCalendar(time, state.profile.id)], 'lifeforge-reminder.ics', { type: 'text/calendar' });
+    const status = form.querySelector('[role=status]');
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'LifeForge daily reminder' }); }
+      catch (error) { if (error.name === 'AbortError') return; download(file, file.name); }
+    } else download(file, file.name);
+    state.settings.reminderChoice = time;
+    save(); render(); status.hidden = false;
+    status.textContent = 'Open the file in your calendar, save the event, and check that its alert is enabled.';
+  };
+}
+
 function viewMe() {
   const P = state.profile;
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches;
@@ -982,9 +1138,12 @@ function viewMe() {
     </div>
   </section>
   ${accountCard()}
+  <section class="card"><h2>Daily reminder</h2>
+    <p class="muted small">${validTime(state.settings.reminderChoice) ? `Last calendar export: ${state.settings.reminderChoice} (local time).` : 'Choose a time to log your quests each day.'}</p>
+    <button class="btn ghost" data-act="reminder">Set up calendar reminder</button></section>
   <section class="card">
     <div class="row between"><h2>Categories</h2><button class="btn ghost sm" data-act="edit-cat" ${state.categories.length >= 12 ? 'disabled' : ''}>+ New</button></div>
-    <p class="muted small">Each category is one spoke of your wheel with its own quests and level. You need 3–12. New quests and XP changes go to your group for approval.</p>
+    <p class="muted small">Each category is one spoke of your wheel with its own quests and level. You need 3–12. Choose Only me when adding a quest to keep it private. Shared custom quests go to your group for approval.</p>
     <ul class="catlist">${state.categories.map((c, i) => `<li>${dot(c, 'sm')}<div class="grow"><b>${esc(c.name)}</b><div class="muted small">${esc(c.archetype || '—')} · ${state.actions.filter((a) => a.catId === c.id).length} quests</div></div>
       <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
       <button class="icon-btn" data-act="move-cat" data-id="${esc(c.id)}" data-dir="1" ${i === state.categories.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
@@ -992,7 +1151,7 @@ function viewMe() {
   </section>
   <section class="card">
     <h2>Data</h2>
-    <p class="muted small">Your full history (${state.logs.length} entries) lives in this browser${state.account ? ' and in your account' : ''}.${state.group ? ' Your group gets your quests and the last 30 days of entries, never your notes.' : ''} ${state.account ? 'A backup file is still a handy offline copy.' : 'Export a backup now and then, or create an account to sync your devices.'}</p>
+    <p class="muted small">Your full history (${state.logs.length} entries) lives in this browser${state.account ? ' and in your account' : ''}.${state.group ? ' Your group sees shared quests and the last 30 days of shared entries.' : ''} ${state.account ? 'A backup file is still a handy offline copy.' : 'Export a backup now and then, or create an account to sync your devices.'}</p>
     <div class="row gap wrap">
       <button class="btn primary" data-act="export">Export backup</button>
       <label class="btn ghost">Import backup<input type="file" accept="application/json,.json" data-chg="import" hidden></label>
@@ -1028,11 +1187,12 @@ function editCategory(id) {
         <label class="w-sm">Colour<input type="color" name="color" value="${esc(cat.color)}"></label>
       </div>
       <h3>Quests</h3>
-      <p class="muted small">XP per completion (1–100). <b>Daily</b> quests show in Today and count toward your streak. New quests and XP changes go to your group for approval.</p>
+      <p class="muted small">XP per completion (1–100). <b>Daily</b> quests show in Today and count toward your streak. Choose Only me when adding a quest to keep it private. Shared custom quests go to your group for approval.</p>
       <div class="acts">${acts.map((a, i) => `<div class="act-row" data-i="${i}">
         <input name="an" maxlength="40" value="${esc(a.name)}" placeholder="Quest name" aria-label="Quest name">
         <input name="ax" type="number" min="1" max="100" value="${a.xp}" aria-label="XP">
         <label class="chk small"><input type="checkbox" name="ad" ${a.daily ? 'checked' : ''}>daily</label>
+        <label class="chk small"><input type="checkbox" name="personal" ${a.private ? 'checked' : ''} ${state.actions.some((x) => x.id === a.id) ? 'disabled' : ''}>Only me</label>
         <button type="button" class="icon-btn" data-rm="${i}" aria-label="Remove quest">✕</button>
         ${a.id && state.actions.some((x) => x.id === a.id) ? `<div class="act-st">${pill(questStatus(a, state).status)}</div>` : ''}</div>`).join('')}</div>
       <button type="button" class="btn ghost sm" id="addact">+ Add quest</button>
@@ -1050,6 +1210,7 @@ function editCategory(id) {
         name: row.querySelector('[name=an]').value.trim(),
         xp: clampInt(row.querySelector('[name=ax]').value, 1, 100, 1),
         daily: row.querySelector('[name=ad]').checked,
+        ...(row.querySelector('[name=personal]').checked ? { private: true } : {}),
       }));
     };
     $('#addact').onclick = () => { read(); acts.push({ id: uid(), catId: cat.id, name: '', xp: 3, daily: false }); draw(); document.querySelector('.act-row:last-child [name=an]')?.focus(); };
@@ -1058,7 +1219,7 @@ function editCategory(id) {
       if (state.categories.length <= 3) { toast('Keep at least 3 categories for the wheel'); return; }
       const n = state.logs.filter((l) => l.catId === id).length;
       if (!confirm(`Delete “${orig.name}”, its quests and ${n} logged entr${n === 1 ? 'y' : 'ies'}? This can't be undone.`)) return;
-      const gone = state.logs.filter((l) => l.catId === id).map((l) => l.id);
+      const gone = state.logs.filter((l) => l.catId === id && !l.private).map((l) => l.id);
       state.categories = state.categories.filter((c) => c.id !== id);
       state.actions = state.actions.filter((a) => a.catId !== id);
       state.logs = state.logs.filter((l) => l.catId !== id);
@@ -1074,6 +1235,7 @@ function editCategory(id) {
       const clean = acts.filter((a) => a.name).map((a) => {
         const o = old.get(a.id);
         const next = { ...a, catId: cat.id };
+        if (next.private) return next;
         if (o && o.xp === a.xp) return next;                                  // unchanged XP: keeps its status
         if (!o && DEFAULT_XP[a.id] === a.xp) return next;                      // a standard quest
         if (o && !o.proposalId && DEFAULT_XP[a.id] === a.xp) return next;     // back to its standard XP
@@ -1111,15 +1273,19 @@ function openCategory(id) {
 function customQuest(catId) {
   openModal(`<form id="cq" class="form">
     <div class="mhead"><h2>Custom quest</h2><button type="button" class="icon-btn" data-act="close" aria-label="Close">✕</button></div>
-    <p class="muted small">Your group votes on custom quests. They earn XP once a majority approves, at the XP the group agrees on.</p>
+    <p class="muted small">Shared quests go to your group for a vote. Choose Only me to earn personal XP and keep the quest off your group wheel.</p>
     <label>Area<select name="cat">${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === catId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
     <label>What did you do?<input name="qname" required maxlength="40" placeholder="e.g. Fixed my bike"></label>
     <div class="row gap"><label class="w-sm">XP<input name="xp" type="number" min="1" max="100" value="3"></label>
       <label class="grow">Note <small class="muted">(private, never shared)</small><input name="note" maxlength="280"></label></div>
+    <label>Visibility<select name="visibility"><option value="group">Share with group</option><option value="private">Only me</option></select></label>
     <label class="chk"><input type="checkbox" name="keep"> save as a reusable quest</label>
     <div class="row gap end mt"><button type="button" class="btn ghost" data-act="close">Cancel</button><button class="btn primary">Log &amp; propose</button></div>
   </form>`);
   const f = $('#cq');
+  f.elements.visibility.onchange = () => {
+    f.querySelector('.btn.primary').textContent = f.elements.visibility.value === 'private' ? 'Log privately' : 'Log & propose';
+  };
   f.elements.namedItem('qname').focus();
   f.onsubmit = (e) => {
     e.preventDefault();
@@ -1128,15 +1294,14 @@ function customQuest(catId) {
     if (!name) return;
     const note = E('note').value.trim();
     closeModal();
-    if (E('keep').checked) {
-      const actionId = uid();
-      const proposalId = queueProposal({ kind: 'quest', catId: catId2, name, xp, daily: false });
-      state.actions.push({ id: actionId, catId: catId2, name, xp, daily: false, proposalId });
-      addLog({ actionId, catId: catId2, name, xp, note });
-    } else {
-      const proposalId = queueProposal({ kind: 'once', catId: catId2, name, xp, daily: false });
-      addLog({ actionId: 'custom', catId: catId2, name, xp, note, proposalId });
-    }
+    const personal = E('visibility').value === 'private';
+    const keep = E('keep').checked;
+    const actionId = keep ? uid() : 'custom';
+    const visibility = personal ? { private: true } : {
+      proposalId: queueProposal({ kind: keep ? 'quest' : 'once', catId: catId2, name, xp, daily: false }),
+    };
+    if (keep) state.actions.push({ id: actionId, catId: catId2, name, xp, daily: false, ...visibility });
+    addLog({ actionId, catId: catId2, name, xp, note, ...visibility });
   };
 }
 
@@ -1163,47 +1328,35 @@ function weeklyReview() {
   };
 }
 
+function resumeInvite() {
+  if (!pendingInvite || !state.profile.onboarded) return false;
+  const invite = pendingInvite;
+  pendingInvite = null;
+  openInvite(invite);
+  return true;
+}
+
 function onboarding() {
   if (state.profile.onboarded || dialog.open) return;
-  openModal(`<form id="ob" class="form onboard">
-    <img class="ob-logo" src="icons/icon.svg" width="76" height="76" alt="LifeForge">
-    <div class="eyebrow">// NEW CHARACTER</div>
-    <h2 class="ob-title">Build yourself. Build together.</h2>
-    <p class="muted small">Log quests, earn XP and level up the 8 areas of your life. Join a group to vote on custom quests together. Your private notes stay private.</p>
+  if (sync.configured() && navigator.onLine && !state.account) openAccount('signin');
+  else guestCharacter();
+}
+
+function guestCharacter() {
+  openModal(`<form id="ob" class="form auth-form">
+    <div class="auth-brand"><img src="icons/icon.svg" alt="" width="32" height="32">LifeForge</div>
+    <h2>Name your character</h2>
+    <p class="muted small">${state.account ? 'Choose the name on your character sheet.' : 'Your progress is saved on this device.'}</p>
     <label>Character name<input name="pname" required maxlength="40" autocomplete="nickname"></label>
-    ${sync.configured() ? `<fieldset class="choice acct-fs"><legend>Account <span class="muted">· optional</span></legend>
-      <label>Email<input name="email" type="email" maxlength="120" autocomplete="email" inputmode="email" autocapitalize="off"></label>
-      <label>Password<input name="pw" type="password" autocomplete="new-password" placeholder="at least 6 characters"></label>
-      <p class="faint small">Keeps your progress on all your devices. Leave blank to play on this phone only.</p></fieldset>` : ''}
-    <p class="err small" role="alert" hidden></p>
     <button class="btn primary wide">Begin</button>
-    ${sync.configured() ? '<button type="button" class="btn ghost wide" data-act="account" data-mode="signin">I already have an account: sign in</button>' : ''}
+    ${sync.configured() && !state.account ? '<button type="button" class="auth-link" data-act="account" data-mode="signin">Back to sign in</button>' : ''}
   </form>`);
-  const f = $('#ob');
-  f.onsubmit = async (e) => {
-    e.preventDefault();
-    const n = f.elements.namedItem('pname').value.trim();
-    if (!n) return;
-    const em = f.elements.namedItem('email')?.value.trim() || '', pw = f.elements.namedItem('pw')?.value || '';
-    const err = f.querySelector('.err'), btn = f.querySelector('.btn.primary');
-    const fail = (msg) => { err.textContent = msg; err.hidden = false; btn.disabled = false; btn.textContent = 'Begin'; };
-    if (em || pw) {
-      if (!em || pw.length < 6) return fail('For an account, enter an email and a password of at least 6 characters, or leave both blank.');
-      err.hidden = true; btn.disabled = true; btn.textContent = 'Creating your account…';
-      state.profile.name = n; state.profile.onboarded = true;
-      try { await createAccount(em, pw); } catch (x) {
-        state.profile.onboarded = false;
-        console.warn('[account]', x.code || x.message);
-        return fail(accountError(x));
-      }
-      commit();
-    } else {
-      state.profile.name = n; state.profile.onboarded = true;
-      closeModal(); commit();
-    }
-    if (pendingInvite) { const inv = pendingInvite; pendingInvite = null; setTimeout(() => openInvite(inv), 80); return; }
-    toast(`Welcome, ${n}. Tap a daily habit to earn your first XP.`);
-    tab = 'quests'; render();
+  $('#ob').onsubmit = (event) => {
+    event.preventDefault();
+    const name = event.target.elements.pname.value.trim();
+    if (!name) return;
+    state.profile.name = name; state.profile.onboarded = true;
+    closeModal(); tab = 'quests'; commit(); resumeInvite();
   };
 }
 
@@ -1235,18 +1388,23 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
-function castVote(pid, ok, xp) {
-  if (!state.group) return;
-  sync.vote(state.group.id, pid, ok, clampInt(xp, 1, 100, 1))
-    .catch((e) => toast(e.code === 'permission-denied' ? "You can't vote on that one" : groupError(e)));
-  toast(ok ? `Approved at +${clampInt(xp, 1, 100, 1)} XP` : 'Rejected');
+async function castVote(pid, ok, xp) {
+  const proposal = remote.proposals.find((p) => p.id === pid);
+  if (!state.group || !proposal) return;
+  const value = clampInt(xp, 1, 100, 1);
+  const current = proposal.votes?.[myUid()];
+  if (current?.ok === ok && current.xp === value) return;
+  try {
+    await sync.vote(state.group.id, pid, proposal.name, ok, value);
+    toast(ok ? `Approved at +${value} XP` : 'Rejected');
+  } catch (e) { toast(e.code === 'permission-denied' ? "You can't vote on that one" : groupError(e)); }
 }
 
 // ---------- events ----------
 const ACTS = {
   tab: (el) => { tab = el.dataset.tab; logLimit = 40; render(); scrollTo(0, 0); },
   close: closeModal,
-  log: (el) => logAction(el.dataset.id),
+  log: (el) => logAction(el.dataset.id, el.dataset.visibility),
   'toggle-daily': (el) => {
     const today = dateKey();
     const ex = state.logs.findLast((l) => l.date === today && l.actionId === el.dataset.id);
@@ -1315,7 +1473,15 @@ const ACTS = {
     if (state.group) { await sync.leaveGroup(state.group.id).catch(() => {}); stopGroup(); }
     state = normalize({}); tab = 'sheet'; commit(); onboarding();
   },
-  account: (el) => openAccount(el.dataset.mode),
+  'read-activity': () => {
+    try { localStorage.setItem(readKey(), JSON.stringify(remote.activity.map((e) => e.id))); }
+    catch { toast('Could not save read status on this device.'); }
+    render();
+  },
+  reminder: openReminder,
+  'skip-reminder': () => { state.settings.reminderChoice = 'skip'; save(); render(); },
+  guest: guestCharacter,
+  account: (el) => openAccount(el.dataset.mode, dialog.open ? modalBody.querySelector('[name=email]')?.value || '' : state.account?.email || ''),
   'pw-reset': forgotPassword,
   'sign-out': () => signOutAccount(),
   install: async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; render(); },
@@ -1345,8 +1511,7 @@ document.addEventListener('change', async (e) => {
       stopGroup();
       state = normalize({ ...data, account: state.account }); commit(); toast('Backup restored');
       if (state.group) startGroup();
-if (state.account) startAccount();
-window.addEventListener('online', () => scheduleAccountPush(0));
+      if (state.account) startAccount();
     } catch { toast("That file isn't a LifeForge backup"); }
     el.value = '';
   }

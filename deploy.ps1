@@ -39,6 +39,7 @@ if (-not (Test-Native { gh repo view "$owner/$Repo" })) {
 
 Write-Host "[4/4] Publishing to Firebase Hosting (lifeforge.web.app)..." -ForegroundColor Cyan
 $env:npm_config_loglevel = "error"
+Invoke-Native { npx.cmd --yes firebase-tools@13 deploy --only firestore:rules } "firestore rules deploy"
 Invoke-Native { npx.cmd --yes firebase-tools@13 deploy --only hosting } "firebase hosting deploy"
 Write-Host "`nDone. Live at: https://lifeforge.web.app" -ForegroundColor Green
 Write-Host "(GitHub Pages also updates from the push and shows the 'we've moved' notice.)"
