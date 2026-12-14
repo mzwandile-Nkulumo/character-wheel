@@ -4,7 +4,7 @@
     "site": "lifeforge",
     "public": ".",
     "ignore": [
-      "firebase.json", ".firebaserc", "firestore.rules", "**/.*", "**/node_modules/**",
+      "firebase.json", ".firebaserc", "firestore.rules", ".git/**", ".git", ".firebase/**", ".firebase", "**/.*", "**/.*/**", "**/node_modules/**",
       "test/**", "tools/**", "*.ps1", "*.log", "README.md", "package.json"
     ],
     "headers": [
