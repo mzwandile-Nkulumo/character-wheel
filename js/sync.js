@@ -256,3 +256,15 @@ export async function watchAccount(uid, sinceMs, { onMeta, onLogs, onError }) {
   ];
   return () => uns.forEach((u) => u());
 }
+
+// ---------- push notifications ----------
+// pushSubs/{uid}_{hash}: this device's push endpoint and reminder choices (see push-schedule.js).
+export async function savePushSub(id, data) {
+  const { db, F } = await connect();
+  return withTimeout(F.setDoc(F.doc(db, 'pushSubs', id), data, { merge: true }));
+}
+
+export async function deletePushSub(id) {
+  const { db, F } = await connect();
+  return withTimeout(F.deleteDoc(F.doc(db, 'pushSubs', id)), 6000);
+}

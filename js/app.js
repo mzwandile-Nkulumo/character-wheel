@@ -12,8 +12,9 @@ import * as sync from './sync.js';
 import { validTime, roundTime, googleCalendarUrl, calendarFilePath } from './reminders.js';
 import { metaOf, hash, mergeStates, accountItems, unpackAccount, PRIVATE_QUEST } from './merge.js';
 import { icon } from './icons.js';
+import * as push from './push.js';
 
-const VERSION = '2.7.1';
+const VERSION = '2.8.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -284,6 +285,7 @@ async function signInAccount(email, pw, how) {
   await sync.verifyCredentials(email, pw); // fail fast, before touching anything on this device
   // This device's anonymous identity is about to be replaced: leave its group as that identity.
   if (state.group && !state.account) await sync.leaveGroup(state.group.id).catch(() => {});
+  await push.forget(); // this device's alerts belong to the identity being left
   stopGroup(); stopAccount();
   state.group = null;
   await sync.flushWrites(5000);
@@ -305,6 +307,7 @@ async function signInAccount(email, pw, how) {
   await startAccount();
   pushAccount();
   if (state.group) startGroup();
+  push.refresh().catch(() => {});
   closeModal(); tab = 'sheet'; render();
   if (!state.profile.onboarded) guestCharacter();
   else resumeInvite();
@@ -316,6 +319,7 @@ async function signOutAccount(ask = true) {
   pushAccount();
   if (!(await sync.flushWrites(8000)) && !confirm("Some changes haven't reached your account yet (you look offline). Sign out anyway and lose them?")) return false;
   stopAccount(); stopGroup();
+  await push.disable().catch(() => {});
   await sync.signOutAccount().catch((e) => console.warn('[account]', e.message));
   try { localStorage.removeItem(SYNC_KEY); localStorage.removeItem('character-wheel.sync'); } catch { /* blocked */ }
   acct.book = null;
@@ -435,6 +439,7 @@ async function flushOutbox() {
           name: p.name, xp: p.xp, daily: p.daily, voters, createdAt: p.createdAt,
         });
         delete state.outbox[pid];
+        push.nudge();
       } catch (e) {
         if (e.code === 'permission-denied') { delete state.outbox[pid]; console.warn('[council] proposal refused', pid); } else break;
       }
@@ -755,6 +760,8 @@ function render() {
   if (showPrompt && inTutorial) prompt = banner('spark', 'Your first quest', 'Pick one real activity and watch your character change.', '<button class="btn primary sm" data-act="tutorial">Continue</button>');
   else if (showPrompt && !state.settings.reminderChoice) prompt = reminderPrompt();
   view.innerHTML = movedBanner() + prompt + views[tab](S);
+  // Animate cards only when the user switches tab, not on every live-data redraw.
+  view.classList.toggle('enter', view.dataset.tab !== undefined && view.dataset.tab !== tab);
   view.dataset.tab = tab;
   if (dialog.open && modalRefresh) modalRefresh();
 }
@@ -1193,45 +1200,67 @@ function logTutorialQuest() {
   showTutorial('sheet');
 }
 
-// ----- daily reminder: one tap adds a repeating event (with an alert) to the user's own calendar.
-// No server, no subscription: Google gets a prefilled "new event" link, Apple a static .ics file.
+// ----- reminders + notifications -----
+// Push (via the LifeForge Worker) is the main path: it reaches the phone even with the app closed,
+// and the same switch carries group alerts. Calendar events stay as a fallback for devices
+// without web push.
 const REMINDER_PRESETS = ['07:00', '12:30', '18:00', '20:00', '21:30'];
 const fmtTime = (t) => { const [h, m] = t.split(':').map(Number); return new Date(2000, 0, 1, h, m).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); };
+const PUSH_ERRORS = {
+  blocked: 'Notifications are blocked for LifeForge. Allow them in your phone’s settings, then try again.',
+  dismissed: 'No problem. Tap the button again when you’re ready to allow notifications.',
+  timeout: 'Couldn’t reach the server. Check your connection and try again.',
+  lost: 'This device’s notification permission was reset. Turn notifications on again.',
+};
+const pushError = (e) => PUSH_ERRORS[e?.message] || 'Something went wrong turning on notifications. Try again.';
+const installSteps = `<ol class="steps small">
+  <li>Open <b>lifeforge.web.app</b> in <b>Safari</b> and tap <b>Share</b> ${icon('share', 15)}</li>
+  <li>Choose <b>Add to Home Screen</b></li>
+  <li>Open LifeForge from your Home Screen and turn on reminders there</li></ol>`;
 
 function reminderPrompt() {
-  return banner('bell', 'When do you want to log?', 'Add a daily reminder to your calendar in one tap.',
+  const how = push.availability() === 'off' ? 'Add a daily reminder to your calendar in one tap.' : 'Get a daily nudge to log your quests.';
+  return banner('bell', 'When do you want to log?', how,
     '<button class="btn primary sm" data-act="reminder">Pick a time</button><button class="btn ghost sm" data-act="skip-reminder">Not now</button>');
 }
 
 function openReminder() {
+  const avail = push.availability();
+  const P = push.prefs();
   const saved = validTime(state.settings.reminderChoice) ? state.settings.reminderChoice : '';
-  let time = roundTime(saved || '20:00');
-  // The .ics file opens in whatever calendar app the device uses by default (Apple Calendar,
-  // Samsung Calendar, Outlook...). Google's link is the fallback for phones with no handler.
-  const links = [
-    `<a class="btn wide primary cal" data-cal="device" target="_blank" rel="noopener">${icon('calendar')} Add to my calendar</a>`,
-    `<a class="btn wide ghost sm cal" data-cal="google" target="_blank" rel="noopener">Didn't open? Use Google Calendar</a>`,
-  ];
+  let time = roundTime((P.on && P.time) || saved || '20:00');
+  const calendar = `
+    <a class="btn wide ${avail === 'off' || avail === 'unsupported' ? 'primary' : 'ghost'} cal" data-cal="device" target="_blank" rel="noopener">${icon('calendar')} Add to my calendar</a>
+    <a class="btn wide ghost sm cal" data-cal="google" target="_blank" rel="noopener">Use Google Calendar</a>`;
+  let main;
+  if (avail === 'ready') {
+    main = `<label class="chk mt"><input type="checkbox" name="pgroups" ${P.groups ? 'checked' : ''}> Also notify me about group votes</label>
+      <div class="stack"><button type="button" class="btn primary wide" data-push="on">${icon('bell')} ${P.on ? 'Save reminder' : 'Turn on reminders'}</button></div>
+      ${push.blocked() ? `<p class="note small">${PUSH_ERRORS.blocked}</p>` : ''}
+      <details class="help small"><summary>Prefer your calendar?</summary><div class="stack">${calendar}</div></details>`;
+  } else if (avail === 'install') {
+    main = `<div class="note small"><b>On iPhone, notifications need LifeForge on your Home Screen.</b>${installSteps}</div>
+      <details class="help small"><summary>Use your calendar instead</summary><div class="stack">${calendar}</div></details>`;
+  } else {
+    main = `<div class="stack">${calendar}</div>`;
+  }
   openModal(`<div class="mhead"><div><div class="eyebrow">Daily reminder</div><h2>When do you want to log?</h2></div><button class="icon-btn" data-act="close" aria-label="Close">${icon('x')}</button></div>
-    <p class="muted small">Pick a time, then add it to your calendar. It repeats every day and alerts you, with nothing to install or pay for.</p>
+    <p class="muted small">${avail === 'ready' ? 'LifeForge will send a notification at this time every day, even when the app is closed.' : 'Pick a time for a daily reminder to log your quests.'}</p>
     <div class="tchips" role="radiogroup" aria-label="Reminder time">${REMINDER_PRESETS.map((t) => `<button type="button" class="tchip" data-time="${t}" role="radio">${fmtTime(t)}</button>`).join('')}</div>
     <label>Or choose your own time<input type="time" name="rtime" step="900" value="${time}"></label>
-    <div class="stack">${links.join('')}</div>
-    <p class="small" role="status" hidden></p>
-    ${saved ? '<p class="note small">Changing the time? Delete the old <b>Log your LifeForge quests</b> event in your calendar (choose <b>all events</b>), so you only get one alert.</p>' : ''}
-    <details class="help small"><summary>How it works</summary>
-      <p class="muted"><b>Add to my calendar</b> hands a repeating event to your phone's default calendar app, with the alert already set. On iPhone you'll see “Add to Calendar”. On Android, tap the downloaded file (or Open) and pick your calendar.</p>
-      <p class="muted">If nothing opens it, use <b>Google Calendar</b>: it opens with the event filled in. Before you tap Save, check the notification says <b>at time of event</b>.</p>
-      <p class="muted">Times snap to the nearest 15 minutes.</p></details>`);
+    ${main}
+    <p class="small" role="status" hidden></p>`);
   const input = modalBody.querySelector('[name=rtime]');
   const status = modalBody.querySelector('[role=status]');
+  const say = (text, bad) => { status.hidden = false; status.textContent = text; status.classList.toggle('err', !!bad); };
   const set = (t) => {
     if (!validTime(t)) return;
     time = roundTime(t);
     if (input.value !== time) input.value = time;
     modalBody.querySelectorAll('.tchip').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.time === time)));
-    modalBody.querySelector('[data-cal=google]').href = googleCalendarUrl(time);
-    modalBody.querySelector('[data-cal=device]').href = calendarFilePath(time);
+    const g = modalBody.querySelector('[data-cal=google]'), d = modalBody.querySelector('[data-cal=device]');
+    if (g) g.href = googleCalendarUrl(time);
+    if (d) d.href = calendarFilePath(time);
   };
   set(time);
   modalBody.querySelectorAll('.tchip').forEach((b) => { b.onclick = () => set(b.dataset.time); });
@@ -1240,18 +1269,61 @@ function openReminder() {
     a.onclick = () => {
       state.settings.reminderChoice = time;
       save();
-      status.hidden = false;
-      status.textContent = `Set for ${fmtTime(time)} every day. Save the event in ${a.dataset.cal === 'google' ? 'Google Calendar' : 'your calendar'} to finish.`;
+      say(`Set for ${fmtTime(time)} every day. Save the event in your calendar to finish.`);
       setTimeout(render, 0);
     };
   });
+  const btn = modalBody.querySelector('[data-push=on]');
+  if (btn) {
+    btn.onclick = () => {
+      const groups = modalBody.querySelector('[name=pgroups]').checked;
+      btn.disabled = true;
+      btn.textContent = 'Turning on…';
+      // enable() asks for permission first thing, while this tap still counts as a user gesture.
+      (push.prefs().on ? push.update({ remind: true, groups, time }) : push.enable({ remind: true, groups, time }))
+        .then(() => {
+          state.settings.reminderChoice = time; save(); render();
+          say(`Done. You’ll get a reminder at ${fmtTime(time)} every day.`);
+          btn.innerHTML = `${icon('check')} Reminder saved`;
+        })
+        .catch((e) => { say(pushError(e), true); btn.disabled = false; btn.innerHTML = `${icon('bell')} Try again`; });
+    };
+  }
 }
 
 function reminderCard() {
+  const avail = push.availability();
+  const P = push.prefs();
   const t = state.settings.reminderChoice;
+  if (avail === 'ready' && P.on) {
+    return `<section class="card" id="notif-card"><div class="row gap"><span class="tile">${icon('bell', 20)}</span><div class="grow"><h2>Notifications</h2>
+      <p class="muted small">On for this device.</p></div></div>
+      <label class="chk mt"><input type="checkbox" data-chg="push-remind" ${P.remind ? 'checked' : ''}> Daily reminder at <b>${fmtTime(P.time)}</b></label>
+      <label class="chk mt"><input type="checkbox" data-chg="push-groups" ${P.groups ? 'checked' : ''}> Group votes and new quests</label>
+      <div class="row gap wrap mt"><button class="btn ghost sm" data-act="reminder">Change time</button>
+      <button class="btn ghost sm" data-act="push-test">Send a test</button>
+      <button class="btn ghost sm" data-act="push-off">Turn off</button></div>
+      <p class="small" role="status" hidden></p></section>`;
+  }
+  if (avail === 'ready') {
+    return `<section class="card" id="notif-card"><div class="row gap"><span class="tile">${icon('bell', 20)}</span><div class="grow"><h2>Notifications</h2>
+      <p class="muted small">A daily reminder to log your quests, and alerts when your group proposes or votes.</p></div></div>
+      <button class="btn primary mt" data-act="reminder">Turn on notifications</button></section>`;
+  }
+  if (avail === 'install') {
+    return `<section class="card" id="notif-card"><div class="row gap"><span class="tile">${icon('bell', 20)}</span><div class="grow"><h2>Notifications</h2>
+      <p class="muted small">On iPhone, LifeForge can notify you once it’s on your Home Screen.</p></div></div>${installSteps}
+      <button class="btn ghost sm mt" data-act="reminder">Use my calendar instead</button></section>`;
+  }
   return `<section class="card"><div class="row gap"><span class="tile">${icon('bell', 20)}</span><div class="grow"><h2>Daily reminder</h2>
     <p class="muted small">${validTime(t) ? `Every day at <b>${fmtTime(t)}</b>, in your calendar.` : 'A daily nudge to log your quests, in your own calendar.'}</p></div></div>
     <button class="btn ${validTime(t) ? 'ghost' : 'primary'} mt" data-act="reminder">${validTime(t) ? 'Change time' : 'Set a reminder'}</button></section>`;
+}
+
+function notifStatus(text, bad) {
+  const s = document.querySelector('#notif-card [role=status]');
+  if (!s) { toast(text); return; }
+  s.hidden = false; s.textContent = text; s.classList.toggle('err', !!bad);
 }
 
 function viewMe() {
@@ -1538,6 +1610,7 @@ async function castVote(pid, ok, xp) {
   if (current?.ok === ok && current.xp === value) return;
   try {
     await sync.vote(state.group.id, pid, proposal.name, ok, value);
+    push.nudge();
     toast(ok ? `Approved at +${value} XP` : 'Rejected');
   } catch (e) { toast(e.code === 'permission-denied' ? "You can't vote on that one" : groupError(e)); }
 }
@@ -1629,6 +1702,13 @@ const ACTS = {
     state.settings.tutorial = el.dataset.result; tab = 'sheet'; closeModal(); commit(); scrollTo(0, 0);
   },
   reminder: openReminder,
+  'push-test': (el) => {
+    el.disabled = true;
+    push.sendTest().then(() => notifStatus('Test sent. It should arrive in a few seconds.'))
+      .catch((e) => notifStatus(e.message === 'lost' ? PUSH_ERRORS.lost : 'The test didn’t go through. Try again in a minute.', true))
+      .finally(() => { el.disabled = false; });
+  },
+  'push-off': async () => { await push.disable(); toast('Notifications off for this device'); render(); },
   'skip-reminder': () => { state.settings.reminderChoice = 'skip'; save(); render(); },
   guest: guestCharacter,
   account: (el) => openAccount(el.dataset.mode, dialog.open ? modalBody.querySelector('[name=email]')?.value || '' : state.account?.email || ''),
@@ -1651,6 +1731,10 @@ document.addEventListener('change', async (e) => {
   else if (k === 'theme') { state.settings.theme = el.value; commit(); }
   else if (k === 'ratings') { showRatings = el.checked; render(); }
   else if (k === 'accent') { setAccent(el.value); }
+  else if (k === 'push-remind' || k === 'push-groups') {
+    const key = k === 'push-remind' ? 'remind' : 'groups';
+    push.update({ [key]: el.checked }).then(() => notifStatus('Saved.')).catch((e) => { notifStatus(pushError(e), true); render(); });
+  }
   else if (k === 'logfilter') { logFilter = el.value; logLimit = 40; render(); }
   else if (k === 'avatar' && el.files[0]) {
     try { state.profile.avatar = await toAvatar(el.files[0]); commit(); } catch { toast("Couldn't read that image"); }
@@ -1723,6 +1807,14 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 
 // ---------- boot ----------
+{
+  const t = new URLSearchParams(location.search).get('tab');
+  if (['sheet', 'quests', 'group', 'me'].includes(t)) { tab = t; history.replaceState(null, '', location.pathname + location.hash); }
+}
+navigator.serviceWorker?.addEventListener('message', (e) => {
+  if (e.data?.type === 'open-tab' && ['sheet', 'quests', 'group', 'me'].includes(e.data.tab)) { tab = e.data.tab; closeModal(); render(); scrollTo(0, 0); }
+});
+push.refresh().catch(() => {});
 if (proposeUnverified()) save();
 render();
 handleHash();

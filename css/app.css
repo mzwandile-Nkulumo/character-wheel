@@ -101,8 +101,8 @@ main.wrap { max-width: 980px; margin: 0 auto; padding: var(--s4) 16px; }
   margin-bottom: 14px; box-shadow: var(--shadow);
 }
 .grid2 > .card { margin-bottom: 0; }
-#view > .card, #view > .grid2 { animation: rise .32s var(--ease) both; }
-#view > :nth-child(2) { animation-delay: .03s; } #view > :nth-child(3) { animation-delay: .06s; } #view > :nth-child(4) { animation-delay: .09s; }
+#view.enter > .card, #view.enter > .grid2 { animation: rise .28s var(--ease) both; }
+#view.enter > :nth-child(2) { animation-delay: .03s; } #view.enter > :nth-child(3) { animation-delay: .06s; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (max-width: 420px) { .card { padding: var(--s4); border-radius: 20px; } main.wrap { padding: 12px 12px; } }
 
@@ -458,3 +458,9 @@ fieldset.choice label { font-weight: normal; margin: 0; color: var(--text); }
 .tutorial-choices input[type=radio] { width: 20px; height: 20px; padding: 0; margin: 0; accent-color: var(--accent); }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------- notifications ---------- */
+.steps { margin: 10px 0 0; padding-left: 20px; display: grid; gap: 6px; }
+.steps svg.i { vertical-align: -.2em; color: var(--accent-hi); }
+.note .steps { color: var(--text); }
+[role=status].err { color: var(--danger); }

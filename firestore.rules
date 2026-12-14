@@ -17,6 +17,36 @@ service cloud.firestore {
     function int(v, lo, hi) { return v is int && v >= lo && v <= hi; }
 
     // Personal sync space: only the signed-in (non-anonymous) owner.
+    // The push Worker signs in as this one account; it may read only what alerts need.
+    function isPusher() {
+      return signedIn() && request.auth.token.email == 'push-worker@lifeforge.web.app'
+        && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+
+    // One document per device that turned on notifications. Only that user (and the Worker) can see it.
+    match /pushSubs/{id} {
+      function subOk(d) {
+        return d.keys().hasOnly(['uid', 'endpoint', 'p256dh', 'auth', 'remind', 'groups', 'time', 'tz', 'slot', 'last', 'testAt', 'testedAt', 'at'])
+          && d.uid == me() && str(d.endpoint, 700) && d.endpoint.matches('https://.+')
+          && str(d.p256dh, 100) && str(d.auth, 40) && d.remind is bool && d.groups is bool
+          && str(d.time, 5) && str(d.tz, 64) && int(d.slot, -1, 287)
+          && (!('last' in d) || str(d.last, 10)) && (!('testAt' in d) || d.testAt is int)
+          && (!('testedAt' in d) || d.testedAt is int) && d.at is int;
+      }
+      allow read, delete: if isPusher() || (signedIn() && resource.data.uid == me());
+      allow create: if signedIn() && id.matches(me() + '_[A-Za-z0-9_-]{16,64}') && subOk(request.resource.data);
+      allow update: if (signedIn() && resource.data.uid == me() && subOk(request.resource.data)
+          && request.resource.data.get('testedAt', null) == resource.data.get('testedAt', null))
+        || (isPusher() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['slot', 'last', 'testedAt', 'remind']));
+    }
+    match /pushState/{doc} {
+      allow read, write: if isPusher();
+    }
+    // Group alerts: the Worker scans new proposal/vote events across groups.
+    match /{path=**}/activity/{eventId} {
+      allow read: if isPusher();
+    }
+
     function owner(uid) {
       return signedIn() && me() == uid && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
@@ -52,7 +82,7 @@ service cloud.firestore {
           && d.sheet is map && d.cats is list && d.cats.size() <= 16 && d.quests is list && d.quests.size() <= 200;
       }
       match /members/{uid} {
-        allow read: if isMember(gid);
+        allow read: if isMember(gid) || isPusher();
         allow create: if signedIn() && uid == me() && request.resource.data.secret == groupSecret(gid) && validMember();
         allow update: if signedIn() && uid == me() && request.resource.data.secret == resource.data.secret && validMember();
         allow delete: if signedIn() && uid == me();
@@ -88,7 +118,7 @@ service cloud.firestore {
       }
 
       match /proposals/{pid} {
-        allow read: if isMember(gid);
+        allow read: if isMember(gid) || isPusher();
         allow create: if isMember(gid)
           && request.resource.data.keys().hasOnly(['by', 'byName', 'kind', 'catId', 'catName', 'name', 'xp', 'daily', 'voters', 'votes', 'createdAt'])
           && request.resource.data.by == me()

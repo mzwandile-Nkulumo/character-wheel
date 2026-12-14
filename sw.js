@@ -1,7 +1,8 @@
 // Service worker: network-first for the app (always the newest code online), cache when offline.
 // Bump CACHE when you deploy so the old cache gets cleared.
-const CACHE = 'character-wheel-v2.7.1';
+const CACHE = 'character-wheel-v2.8.0';
 const SHELL = [
+  './js/push.js', './js/push-config.js', './js/push-schedule.js',
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/engine.js', './js/store.js', './js/wheel.js', './js/card.js', './js/defaults.js',
   './js/reminders.js', './js/icons.js', './js/sync.js', './js/merge.js', './js/firebase-config.js',
@@ -43,4 +44,35 @@ self.addEventListener('fetch', (e) => {
     if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
     return res;
   }).catch(() => caches.match(req, { ignoreSearch: true })));
+});
+
+// ---------- push notifications ----------
+// Every push must show a notification (browsers require it), so a malformed one still shows a default.
+self.addEventListener('push', (e) => {
+  let m = {};
+  try { m = e.data ? e.data.json() : {}; } catch { /* not JSON */ }
+  const tab = ['sheet', 'quests', 'group', 'me'].includes(m.tab) ? m.tab : 'quests';
+  e.waitUntil(self.registration.showNotification(String(m.title || 'LifeForge').slice(0, 80), {
+    body: String(m.body || 'Log today’s quests.').slice(0, 240),
+    tag: String(m.tag || 'lifeforge').slice(0, 80),
+    icon: './icons/icon-192.png',
+    badge: './icons/icon-192.png',
+    data: { tab },
+  }));
+});
+
+// Tapping a notification opens LifeForge on the right tab (reusing an open window if there is one).
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const tab = e.notification.data?.tab || 'quests';
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const w of wins) {
+      if (new URL(w.url).origin === location.origin) {
+        w.postMessage({ type: 'open-tab', tab });
+        return w.focus();
+      }
+    }
+    return self.clients.openWindow(`./?tab=${tab}`);
+  })());
 });
