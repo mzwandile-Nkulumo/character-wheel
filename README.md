@@ -6,6 +6,8 @@ Live at **https://lifeforge.web.app** (Firebase Hosting). The old GitHub Pages a
 
 Your Life OS character sheet as an installable app. Log quests, earn XP, level up the 8 areas of your Wheel of Life, play it with a **group** that votes on custom quests, and sync it across your own devices with an **account**.
 
+New characters get a three-step tutorial. Preview the XP from an activity or log it privately, then see the change on the character wheel. Skip at any point, resume an unfinished tutorial from Sheet, or replay from **Me → Getting started**.
+
 ## What's in it
 | Tab | What it does |
 |---|---|
@@ -46,9 +48,9 @@ Changes sync live in both directions and work offline (they sync when you're bac
 
 ## Reminders and notifications
 
-Choose a daily time on Sheet or Quests, or open **Me ? Daily reminder** later. Import the generated calendar event and enable its alert. The event repeats at local time while LifeForge is closed. Change its time or remove the series in your calendar.
+Choose a daily time on Sheet or Quests, or open **Me → Daily reminder** later. Import the generated calendar event and enable its alert. The event repeats at local time while LifeForge is closed. Change its time or remove the series in your calendar.
 
-**Group ? Notifications** keeps recent proposals and votes from other members. The Group badge shows unread activity, or outstanding votes once notifications have been read. Read status is saved per device and group.
+**Group → Notifications** keeps recent proposals and votes from other members. The Group badge shows unread activity, or outstanding votes once notifications have been read. Read status is saved per device and group.
 
 Choose **Only me** when logging an entry or adding a reusable quest. It earns personal XP immediately. The group wheel, image card, quest list, feed, and council exclude that progress. Signed-in users can still access it on their own devices.
 

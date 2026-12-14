@@ -24,9 +24,14 @@ test('private quests survive backup and account sync without affecting any group
 
 test('private entries stay outside the legacy browser store across reload and sign-out', (t) => {
   const storage = new Map();
-  t.mock.method(globalThis, 'localStorage', () => ({
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
     getItem: (k) => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k),
-  }), { getter: true });
+  } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else delete globalThis.localStorage;
+  });
   const state = normalize({});
   const a = state.actions[0];
   state.logs.push({ id: 'daily', actionId: a.id, name: 'Only my entry', catId: a.catId, xp: a.xp, date: '2026-12-14', private: true });

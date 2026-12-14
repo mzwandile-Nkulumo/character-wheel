@@ -12,7 +12,7 @@ import * as sync from './sync.js';
 import { validTime, reminderCalendar } from './reminders.js';
 import { metaOf, hash, mergeStates, accountItems, unpackAccount, PRIVATE_QUEST } from './merge.js';
 
-const VERSION = '2.5.0';
+const VERSION = '2.6.0';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const dialog = $('#modal');
@@ -276,7 +276,7 @@ async function createAccount(email, pw, name) {
   pushAccount();
   closeModal(); render();
   toast('Account created.');
-  resumeInvite();
+  if (!resumeInvite() && name) showTutorial('intro');
 }
 
 async function signInAccount(email, pw, how) {
@@ -340,7 +340,7 @@ function forgotPassword() {
     event.preventDefault();
     const button = form.querySelector('.primary'), status = form.querySelector('[role=status]');
     button.disabled = true;
-    status.hidden = false; status.textContent = 'Sending?';
+    status.hidden = false; status.textContent = 'Sending…';
     try {
       await sync.resetPassword(form.elements.email.value.trim());
     } catch (error) {
@@ -748,8 +748,12 @@ function render() {
   }
   const views = { sheet: viewSheet, quests: viewQuests, group: viewGroup, me: viewMe };
   if (!views[tab]) tab = 'sheet';
-  const prompt = state.profile.onboarded && !state.settings.reminderChoice && ['sheet', 'quests'].includes(tab);
-  view.innerHTML = movedBanner() + (prompt ? reminderPrompt() : '') + views[tab](S);
+  const showPrompt = state.profile.onboarded && ['sheet', 'quests'].includes(tab);
+  const inTutorial = ['intro', 'quest', 'sheet'].includes(state.settings.tutorial);
+  let prompt = '';
+  if (showPrompt && inTutorial) prompt = '<section class="card"><h2>Your first quest</h2><button class="btn ghost sm" data-act="tutorial">Continue tutorial</button></section>';
+  else if (showPrompt && !state.settings.reminderChoice) prompt = reminderPrompt();
+  view.innerHTML = movedBanner() + prompt + views[tab](S);
   if (dialog.open && modalRefresh) modalRefresh();
 }
 
@@ -959,7 +963,7 @@ function unreadActivity() {
   return remote.activity.filter((event) => !seen.has(event.id));
 }
 function activityText(event) {
-  return `${memberName(event.actor)} ${event.kind === 'proposal' ? 'proposed' : 'voted on'} ?${event.name}?`;
+  return `${memberName(event.actor)} ${event.kind === 'proposal' ? 'proposed' : 'voted on'} “${event.name}”`;
 }
 function activityCard() {
   const seen = readActivity();
@@ -1082,6 +1086,87 @@ async function copyText(text, msg = 'Link copied') {
 }
 
 // ----- me / settings -----
+// The same XP engine drives the preview and the real sheet. A preview never writes a log.
+const tutorialEntryId = () => 'intro-' + state.profile.id;
+function tutorialChoices() {
+  const picks = ['study', 'exercise', 'catchup'].map((id) => state.actions.find((a) => a.id === id)).filter(Boolean);
+  const choices = [...new Set([...picks, ...state.actions])].slice(0, 3);
+  const cat = state.categories[0];
+  return choices.length ? choices : [{ id: 'intro-practice', name: 'Practiced a skill', catId: cat.id, xp: 1 }];
+}
+
+function showTutorial(step) {
+  const settings = state.settings;
+  const steps = ['intro', 'quest', 'sheet'];
+  if (!steps.includes(step)) step = steps.includes(settings.tutorial) ? settings.tutorial : 'intro';
+  settings.tutorial = step;
+  const choices = tutorialChoices();
+  const selected = choices.find((a) => a.id === settings.tutorialAction) || choices[0];
+  settings.tutorialAction = selected.id;
+  save();
+  const logged = state.logs.find((l) => l.id === tutorialEntryId());
+  const go = (next, label, primary = false) => `<button class="btn ${primary ? 'primary' : 'ghost'} wide" data-act="tutorial" data-step="${next}">${label}</button>`;
+  let content;
+  if (step === 'intro') {
+    content = `<h2>You’re the character</h2>
+      <p>In a game or manhwa, a character grows by training. Here, the training is something you actually do: study, move your body, or show up for a friend.</p>
+      <div class="tutorial-example"><b>${esc(selected.name)}</b><span>+${selected.xp} experience points (XP) in ${esc(catOf(selected.catId).name)}</span></div>
+      <p class="muted small">Each quest adds XP to a life area and to your overall level. Try one to see how it works.</p>
+      ${go('quest', 'Try a quest', true)}`;
+  } else if (step === 'quest') {
+    content = `<h2>Pick one activity</h2>
+      <p>Choose something you did today, or preview an example.</p>
+      <fieldset class="tutorial-choices"><legend class="small">Activity</legend>${choices.map((a) => `<label>
+        <input type="radio" name="tutorial-action" value="${esc(a.id)}" ${a.id === selected.id ? 'checked' : ''}>
+        <span>${esc(a.name)}<small>${esc(catOf(a.catId).name)}</small></span><b>+${a.xp} XP</b></label>`).join('')}</fieldset>
+      ${go('sheet', 'Preview XP', true)}
+      ${settings.tutorialLogged || logged ? '<p class="muted small">You’ve already logged your tutorial quest. You can preview any example.</p>'
+        : '<button class="btn ghost wide" data-act="tutorial-log">I did this today · Log privately</button>'}
+      ${go('intro', 'Back')}`;
+  } else {
+    const real = logged && settings.tutorialResult === 'saved';
+    const entry = real ? logged : { ...selected, actionId: selected.id, private: true, date: dateKey() };
+    const before = real ? computeSheet({ ...state, logs: state.logs.filter((l) => l.id !== logged.id) }) : sheet();
+    const after = real ? sheet() : computeSheet({ ...state, logs: [...state.logs, entry] });
+    const cat = after.cats.find((c) => c.id === entry.catId);
+    const old = before.cats.find((c) => c.id === cat.id);
+    const max = niceMax(Math.max(...after.cats.map((c) => c.value)));
+    const wheel = wheelSVG({ axes: after.cats.map((c) => ({ label: c.name, color: c.color })),
+      series: [{ values: after.cats.map((c) => c.value / max), stroke: 'var(--accent-hi)', fill: 'var(--accent-fill)', dots: true }] });
+    content = `<h2>${real ? 'Your quest is on the sheet' : 'See your XP grow'}</h2>
+      <p>${esc(entry.name)} adds <b>${entry.xp} XP</b> to ${esc(cat.name)} and your overall level.</p>
+      <div class="tutorial-stats"><div><span>${esc(cat.name)}</span><b>${old.xp} → ${cat.xp} XP</b></div>
+        <div><span>Character · Lv ${after.overall.level}</span><b>${before.totalXP} → ${after.totalXP} XP</b></div></div>
+      <div>${bar(cat.frac, cat.color)}<small>${cat.need - cat.into} more XP to reach ${esc(cat.name)} Lv ${cat.level + 1}.</small></div>
+      <div class="tutorial-wheel">${wheel}</div>
+      <p class="muted small">Each spoke is a life area. As you earn XP there, its point moves outward. ${real ? 'This entry is private.' : 'This is a preview. Your actual XP stays the same.'}</p>
+      <p>Next time, open <b>Quests</b> after an activity. Visit <b>Sheet</b> to see your progress. You can explore groups whenever you’re ready.</p>
+      <button class="btn primary wide" data-act="tutorial-end" data-result="done">Open my sheet</button>
+      ${go('quest', 'Back')}`;
+  }
+  openModal(`<section class="tutorial"><div class="row between"><span class="small muted">Getting started · ${steps.indexOf(step) + 1} of 3</span>
+    <button class="auth-link" data-act="tutorial-end" data-result="skipped">Skip tutorial</button></div>${content}</section>`);
+  const heading = modalBody.querySelector('h2');
+  heading.tabIndex = -1; heading.focus();
+}
+
+function logTutorialQuest() {
+  if (state.settings.tutorial !== 'quest' || state.settings.tutorialLogged) return;
+  const action = tutorialChoices().find((a) => a.id === state.settings.tutorialAction);
+  if (!action) return;
+  const existing = state.logs.find((l) => l.id === tutorialEntryId());
+  // A repeat of a daily activity already logged today should not award XP twice.
+  if (!existing && action.daily && state.logs.some((l) => l.actionId === action.id && l.date === dateKey())) {
+    toast('You already logged this habit today. Choose another or preview its XP.');
+    return;
+  }
+  state.settings.tutorialLogged = true;
+  state.settings.tutorial = 'sheet';
+  if (!existing) addLog({ id: tutorialEntryId(), name: action.name, catId: action.catId, actionId: action.id, xp: action.xp, private: true });
+  state.settings.tutorialResult = 'saved';
+  showTutorial('sheet');
+}
+
 function reminderPrompt() {
   return `<section class="card"><h2>When would you like to log?</h2>
     <p class="muted small">Add a daily reminder to your phone calendar.</p>
@@ -1137,6 +1222,9 @@ function viewMe() {
         <span aria-hidden="true">+</span><input type="color" data-chg="accent" value="${esc(state.settings.accent)}" aria-label="Custom accent colour"></label>
     </div>
   </section>
+  <section class="card"><h2>Getting started</h2>
+    <p class="muted small">Try a quest and see how it changes your character.</p>
+    <button class="btn ghost" data-act="tutorial" data-step="intro">Open tutorial</button></section>
   ${accountCard()}
   <section class="card"><h2>Daily reminder</h2>
     <p class="muted small">${validTime(state.settings.reminderChoice) ? `Last calendar export: ${state.settings.reminderChoice} (local time).` : 'Choose a time to log your quests each day.'}</p>
@@ -1356,7 +1444,8 @@ function guestCharacter() {
     const name = event.target.elements.pname.value.trim();
     if (!name) return;
     state.profile.name = name; state.profile.onboarded = true;
-    closeModal(); tab = 'quests'; commit(); resumeInvite();
+    closeModal(); tab = 'sheet'; commit();
+    if (!resumeInvite()) showTutorial('intro');
   };
 }
 
@@ -1478,6 +1567,14 @@ const ACTS = {
     catch { toast('Could not save read status on this device.'); }
     render();
   },
+  tutorial: (el) => {
+    if (el.dataset.step === 'sheet') state.settings.tutorialResult = 'preview';
+    showTutorial(el.dataset.step);
+  },
+  'tutorial-log': logTutorialQuest,
+  'tutorial-end': (el) => {
+    state.settings.tutorial = el.dataset.result; tab = 'sheet'; closeModal(); commit(); scrollTo(0, 0);
+  },
   reminder: openReminder,
   'skip-reminder': () => { state.settings.reminderChoice = 'skip'; save(); render(); },
   guest: guestCharacter,
@@ -1494,6 +1591,7 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('change', async (e) => {
   const el = e.target, k = el.dataset.chg;
+  if (el.name === 'tutorial-action') { state.settings.tutorialAction = el.value; save(); return; }
   if (!k) return;
   if (k === 'name') { state.profile.name = el.value.trim().slice(0, 40); save(); schedulePublish(); }
   else if (k === 'motto') { state.profile.motto = el.value.trim().slice(0, 80); save(); schedulePublish(); }

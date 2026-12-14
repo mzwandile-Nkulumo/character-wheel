@@ -62,6 +62,10 @@ export function normalize(raw = {}) {
     version: 2, profile, categories, actions, logs, reviews, group, decisions, outbox,
     account: r.account && typeof r.account.email === 'string' ? { email: s(r.account.email, 120) } : null,
     settings: {
+      tutorial: ['intro', 'quest', 'sheet', 'done', 'skipped', 'available'].includes(st.tutorial) ? st.tutorial : (profile.onboarded ? 'available' : 'intro'),
+      tutorialAction: pid(st.tutorialAction) ? st.tutorialAction : '',
+      tutorialResult: st.tutorialResult === 'saved' ? 'saved' : 'preview',
+      tutorialLogged: st.tutorialLogged === true,
       reminderChoice: st.reminderChoice === 'skip' || validTime(st.reminderChoice) ? st.reminderChoice : '',
       theme: ['auto', 'dark', 'light'].includes(st.theme) ? st.theme : 'dark',
       accent: HEX.test(st.accent) ? st.accent.toLowerCase() : '#2f8f83',
